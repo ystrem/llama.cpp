@@ -1562,6 +1562,133 @@ llama_model::~llama_model() {
     if (file_rows_fd >= 0) {
         llama_file_close_dup(file_rows_fd);
     }
+    if (output_topn_buf) {
+        ggml_backend_buffer_free(output_topn_buf);
+    }
+    if (output_topn_ctx) {
+        ggml_free(output_topn_ctx);
+    }
+}
+
+// p40: LLAMA_MTP_VOCAB_TOPN=N builds a second head of the N most frequent tokens for the MTP draft context: the draft
+// reads N rows of the head instead of the whole vocabulary. The target verifies every drafted token, so the text can
+// change only through other drafts. The tokens: LLAMA_MTP_VOCAB_FILE (text, one token id a line, most frequent first),
+// filled up with the control tokens and then with the lowest ids (the merges of a BPE vocabulary are in the order of
+// their frequency). Returns false and leaves the full head when anything does not fit.
+bool llama_model::init_output_topn() {
+    if (output_topn_tried) {
+        return output_topn != nullptr;
+    }
+    output_topn_tried = true;
+
+    const char * env = getenv("LLAMA_MTP_VOCAB_TOPN");
+    const int64_t n_want = env ? atoll(env) : 0;
+    if (n_want <= 0) {
+        return false;
+    }
+
+    const int64_t n_vocab = vocab.n_tokens();
+    if (output != nullptr && output->data == nullptr) {
+        // the memory-fit pass loads the model without its data (no_alloc): nothing to read the rows from, and nothing to
+        // draft with. The second head (n_embd bytes a token in Q8_0) is not in the estimate of that pass.
+        return false;
+    }
+    if (output == nullptr || output_hi != nullptr || output->buffer == nullptr || output->ne[1] != n_vocab) {
+        LLAMA_LOG_WARN("%s: LLAMA_MTP_VOCAB_TOPN: this head is not one tensor of the vocabulary, ignored\n", __func__);
+        return false;
+    }
+    const int64_t n_embd_h = output->ne[0];
+    const int64_t blck     = ggml_blck_size(output->type);
+    if (n_embd_h % blck != 0 || n_want >= n_vocab) {
+        LLAMA_LOG_WARN("%s: LLAMA_MTP_VOCAB_TOPN=%lld does not fit this head (%lld tokens, type %s), ignored\n",
+                __func__, (long long) n_want, (long long) n_vocab, ggml_type_name(output->type));
+        return false;
+    }
+    const size_t row_size = ggml_row_size(output->type, n_embd_h);
+    if (row_size * (size_t) n_vocab != ggml_nbytes(output)) {
+        LLAMA_LOG_WARN("%s: LLAMA_MTP_VOCAB_TOPN: unexpected size of the head, ignored\n", __func__);
+        return false;
+    }
+
+    // the tokens, most frequent first
+    std::vector<int32_t> rows;
+    std::vector<uint8_t> taken(n_vocab, 0);
+    rows.reserve(n_want);
+    auto take = [&](int64_t id) {
+        if (id >= 0 && id < n_vocab && !taken[id] && (int64_t) rows.size() < n_want) {
+            taken[id] = 1;
+            rows.push_back((int32_t) id);
+        }
+    };
+    size_t n_file = 0;
+    if (const char * path = getenv("LLAMA_MTP_VOCAB_FILE")) {
+        if (FILE * f = fopen(path, "r")) {
+            char line[256];
+            while (fgets(line, sizeof(line), f)) {
+                char * end = nullptr;
+                const long long id = strtoll(line, &end, 10);
+                if (end != line) {
+                    take(id);
+                }
+            }
+            fclose(f);
+            n_file = rows.size();
+        } else {
+            LLAMA_LOG_WARN("%s: LLAMA_MTP_VOCAB_FILE: cannot open '%s'\n", __func__, path);
+        }
+    }
+    // the control tokens (end of turn, tool calls): few, and a draft that cannot end a turn costs a round
+    const size_t n_before_ctrl = rows.size();
+    for (int64_t id = 0; id < n_vocab; ++id) {
+        if (vocab.token_get_attr((llama_token) id) & (LLAMA_TOKEN_ATTR_CONTROL | LLAMA_TOKEN_ATTR_USER_DEFINED)) {
+            take(id);
+        }
+    }
+    const size_t n_ctrl = rows.size() - n_before_ctrl;
+    for (int64_t id = 0; id < n_vocab && (int64_t) rows.size() < n_want; ++id) {
+        take(id);
+    }
+    const int64_t n_topn = (int64_t) rows.size();
+    // rows in the order of the vocabulary: the reads of the head stay ordered
+    std::sort(rows.begin(), rows.end());
+
+    ggml_init_params ip = { 2*ggml_tensor_overhead(), nullptr, true };
+    output_topn_ctx = ggml_init(ip);
+    if (!output_topn_ctx) {
+        return false;
+    }
+    ggml_tensor * w   = ggml_new_tensor_2d(output_topn_ctx, output->type, n_embd_h, n_topn);
+    ggml_tensor * inv = ggml_new_tensor_1d(output_topn_ctx, GGML_TYPE_I32, n_vocab);
+    ggml_set_name(w,   "output_topn.weight");
+    ggml_set_name(inv, "output_topn_inv");
+
+    output_topn_buf = ggml_backend_alloc_ctx_tensors_from_buft(output_topn_ctx, ggml_backend_buffer_get_type(output->buffer));
+    if (!output_topn_buf) {
+        LLAMA_LOG_WARN("%s: LLAMA_MTP_VOCAB_TOPN: no memory for the second head, ignored\n", __func__);
+        ggml_free(output_topn_ctx);
+        output_topn_ctx = nullptr;
+        return false;
+    }
+
+    {
+        std::vector<uint8_t> full(ggml_nbytes(output));
+        ggml_backend_tensor_get(output, full.data(), 0, full.size());
+        std::vector<uint8_t> sub(row_size * (size_t) n_topn);
+        std::vector<int32_t> inv_data(n_vocab, (int32_t) n_topn);
+        for (int64_t r = 0; r < n_topn; ++r) {
+            memcpy(sub.data() + (size_t) r*row_size, full.data() + (size_t) rows[r]*row_size, row_size);
+            inv_data[rows[r]] = (int32_t) r;
+        }
+        ggml_backend_tensor_set(w,   sub.data(),      0, sub.size());
+        ggml_backend_tensor_set(inv, inv_data.data(), 0, inv_data.size()*sizeof(int32_t));
+    }
+
+    output_topn     = w;
+    output_topn_inv = inv;
+    LLAMA_LOG_INFO("%s: MTP head over %lld of %lld tokens (%zu from the file, %zu control, the rest by id), %.1f MiB on %s\n",
+            __func__, (long long) n_topn, (long long) n_vocab, n_file, n_ctrl,
+            ggml_backend_buffer_get_size(output_topn_buf)/1024.0/1024.0, ggml_backend_buffer_name(output_topn_buf));
+    return true;
 }
 
 void llama_model_base::load_stats(llama_model_loader & ml) {
