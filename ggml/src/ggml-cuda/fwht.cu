@@ -14,7 +14,7 @@
 template <int N, typename T, bool ext = false>
 __launch_bounds__(4*ggml_cuda_get_physical_warp_size(), 1)
 __global__ void fwht_cuda(const T * src, float * dst, const int64_t n_rows, const float scale,
-        const float * signs, const int64_t n_signs, block_q8_1 * y) {
+        const float * signs, const int64_t n_signs, block_q8_1 * y, const uint32_t y_col = 0, const uint32_t y_pad = 0) {
     constexpr int warp_size = ggml_cuda_get_physical_warp_size();
 
     const int64_t r = (int64_t) blockIdx.x * blockDim.y + threadIdx.y;
@@ -86,9 +86,23 @@ __global__ void fwht_cuda(const T * src, float * dst, const int64_t n_rows, cons
     if constexpr (ext) {
         static_assert(warp_size == QK8_1, "fwht_cuda: a q8_1 block per warp register");
         if (y != nullptr) {
+            int64_t ib = r * el_w;
+            if (y_pad != 0) {
+                // GGML_CUDA_P40_FUSE: columns of y_col blocks with y_pad blocks of padding behind
+                // each (a column that is not a multiple of MATRIX_ROW_PADDING values, whole rows of the transform).
+                // The padding is zero, as quantize_q8_1 writes it: the last row of a column writes it.
+                const uint32_t col = (uint32_t) ib / y_col;
+                ib += (int64_t) col * y_pad;
+                if ((uint32_t) (r * el_w) + el_w == (col + 1) * y_col) {
+                    uint32_t * pad = (uint32_t *) (y + ib + el_w);
+                    for (uint32_t k = lane; k < y_pad * (uint32_t) (sizeof(block_q8_1) / sizeof(uint32_t)); k += warp_size) {
+                        pad[k] = 0;
+                    }
+                }
+            }
 #pragma unroll
             for (int i = 0; i < el_w; ++i) {
-                ggml_cuda_q8_1_emit_lane(y, r * el_w + i, lane, reg[i]);
+                ggml_cuda_q8_1_emit_lane(y, ib + i, lane, reg[i]);
             }
         }
     }
@@ -342,11 +356,12 @@ void ggml_cuda_op_rms_norm_mul_silu_fwht(ggml_backend_cuda_context & ctx, const 
 
 template <int N, typename T>
 static void fwht_launch(const ggml_cuda_kernel_launch_params & launch_params, const T * src_d, float * dst_d,
-        const int64_t rows, const float scale, const float * signs, const int64_t n_signs, block_q8_1 * y) {
+        const int64_t rows, const float scale, const float * signs, const int64_t n_signs, block_q8_1 * y,
+        const uint32_t y_col, const uint32_t y_pad) {
     if (signs != nullptr || y != nullptr) {
-        ggml_cuda_kernel_launch(fwht_cuda<N, T, true>, launch_params, src_d, dst_d, rows, scale, signs, n_signs, y);
+        ggml_cuda_kernel_launch(fwht_cuda<N, T, true>, launch_params, src_d, dst_d, rows, scale, signs, n_signs, y, y_col, y_pad);
     } else {
-        ggml_cuda_kernel_launch(fwht_cuda<N, T, false>, launch_params, src_d, dst_d, rows, scale, signs, n_signs, y);
+        ggml_cuda_kernel_launch(fwht_cuda<N, T, false>, launch_params, src_d, dst_d, rows, scale, signs, n_signs, y, y_col, y_pad);
     }
 }
 
@@ -362,9 +377,14 @@ static void fwht_block_launch(const ggml_cuda_kernel_launch_params & launch_para
 
 template <typename T>
 static bool ggml_cuda_op_fwht_impl(ggml_backend_cuda_context & ctx, const ggml_tensor * src, ggml_tensor * dst,
-        const float * signs, const int64_t n_signs, block_q8_1 * y) {
+        const float * signs, const int64_t n_signs, block_q8_1 * y, const int64_t y_ne0) {
     const int     n    = dst->ne[0];
     const int64_t rows = ggml_nrows(dst);
+
+    // the q8_1 form in columns of y_ne0 values that are padded to MATRIX_ROW_PADDING (0: no padding, as before)
+    const uint32_t y_col = y != nullptr && y_ne0 > 0 ? (uint32_t) (y_ne0 / QK8_1) : 0;
+    const uint32_t y_pad = y != nullptr && y_ne0 > 0 ? (uint32_t) ((GGML_PAD(y_ne0, MATRIX_ROW_PADDING) - y_ne0) / QK8_1) : 0;
+    GGML_ASSERT(y_pad == 0 || (ggml_cuda_op_fwht_q8_1_padded_supported(n, y_ne0) && rows * n / QK8_1 < (int64_t) INT32_MAX));
 
     const T *     src_d = (const T *) src->data;
     float *       dst_d = (float *) dst->data;
@@ -384,16 +404,16 @@ static bool ggml_cuda_op_fwht_impl(ggml_backend_cuda_context & ctx, const ggml_t
 
     switch (n) {
         case 64:
-            fwht_launch<64, T>(launch_params, src_d, dst_d, rows, scale, signs, n_signs, y);
+            fwht_launch<64, T>(launch_params, src_d, dst_d, rows, scale, signs, n_signs, y, y_col, y_pad);
             return true;
         case 128:
-            fwht_launch<128, T>(launch_params, src_d, dst_d, rows, scale, signs, n_signs, y);
+            fwht_launch<128, T>(launch_params, src_d, dst_d, rows, scale, signs, n_signs, y, y_col, y_pad);
             return true;
         case 256:
-            fwht_launch<256, T>(launch_params, src_d, dst_d, rows, scale, signs, n_signs, y);
+            fwht_launch<256, T>(launch_params, src_d, dst_d, rows, scale, signs, n_signs, y, y_col, y_pad);
             return true;
         case 512:
-            fwht_launch<512, T>(launch_params, src_d, dst_d, rows, scale, signs, n_signs, y);
+            fwht_launch<512, T>(launch_params, src_d, dst_d, rows, scale, signs, n_signs, y, y_col, y_pad);
             return true;
         default:
             break;
@@ -430,6 +450,10 @@ static bool ggml_cuda_op_fwht_impl(ggml_backend_cuda_context & ctx, const ggml_t
     }
 }
 
+bool ggml_cuda_op_fwht_q8_1_padded_supported(const int64_t n, const int64_t ne0) {
+    return (n == 64 || n == 128 || n == 256 || n == 512) && ne0 % n == 0;
+}
+
 bool ggml_cuda_op_fwht_supported(const int64_t n) {
     switch (n) {
         case 64: case 128: case 256: case 512: case 1024: case 2048: case 4096:
@@ -453,7 +477,7 @@ bool ggml_cuda_op_mul_mat_use_fwht(const struct ggml_tensor * op) {
 }
 
 bool ggml_cuda_op_fwht(ggml_backend_cuda_context & ctx, const ggml_tensor * src, ggml_tensor * dst,
-        const ggml_tensor * signs, void * dst_q8_1) {
+        const ggml_tensor * signs, void * dst_q8_1, const int64_t q8_1_ne0) {
     // src may be the input before its reshape to rows of the transform's size (the fused sign multiply): same elements
     GGML_ASSERT(ggml_nelements(src) == ggml_nelements(dst));
     if (!ggml_is_contiguous(src) || !ggml_is_contiguous(dst)) {
@@ -469,9 +493,9 @@ bool ggml_cuda_op_fwht(ggml_backend_cuda_context & ctx, const ggml_tensor * src,
 
     switch (src->type) {
         case GGML_TYPE_F32:
-            return ggml_cuda_op_fwht_impl<float>(ctx, src, dst, signs_d, n_signs, (block_q8_1 *) dst_q8_1);
+            return ggml_cuda_op_fwht_impl<float>(ctx, src, dst, signs_d, n_signs, (block_q8_1 *) dst_q8_1, q8_1_ne0);
         case GGML_TYPE_F16:
-            return ggml_cuda_op_fwht_impl<half>(ctx, src, dst, signs_d, n_signs, (block_q8_1 *) dst_q8_1);
+            return ggml_cuda_op_fwht_impl<half>(ctx, src, dst, signs_d, n_signs, (block_q8_1 *) dst_q8_1, q8_1_ne0);
         default:
             return false;
     }

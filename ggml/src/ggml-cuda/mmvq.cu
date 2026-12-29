@@ -1812,8 +1812,13 @@ static __device__ __forceinline__ void mmvq_dense_p40_term(
 template <ggml_type type, int K, int CPT, int NC>
 __launch_bounds__(ggml_cuda_get_physical_warp_size(), 1)
 static __global__ void mul_mat_vec_q_dense_p40(
-        const void * vx, const void * vy, float * dst, const uint32_t nrows_x,
+        const void * vx_ptr, const void * vy_ptr, float * dst_ptr, const uint32_t nrows_x,
         const uint32_t stride_col_y, const uint32_t stride_col_dst) {
+    // as mul_mat_vec_q: without __restrict__ the activations are read with LDG.E and not LDG.E.CI (each read
+    // goes to L2 and not through the read-only cache of the SM): measured on a P40 a tenth of the speed
+    const void * GGML_CUDA_RESTRICT vx  = vx_ptr;
+    const void * GGML_CUDA_RESTRICT vy  = vy_ptr;
+    float      * GGML_CUDA_RESTRICT dst = dst_ptr;
     constexpr int      KP = K/CPT;                         // slots a row
     constexpr int      G  = mmvq_dense_p40_gcd32(KP);
     constexpr uint32_t R  = 32/G;                          // rows a block
@@ -1827,7 +1832,7 @@ static __global__ void mul_mat_vec_q_dense_p40(
 
     const uint32_t row0 = R*blockIdx.x;
     ggml_cuda_pdl_sync();
-    const block_q8_1 * y = (const block_q8_1 *) vy;
+    const block_q8_1 * GGML_CUDA_RESTRICT y = (const block_q8_1 *) vy;
 
 #pragma unroll 1
     for (uint32_t pass = 0; pass < P; ++pass) {
@@ -1866,10 +1871,11 @@ static __global__ void mul_mat_vec_q_dense_p40(
     }
 }
 
-// GGML_CUDA_P40_DENSE: 0 = mul_mat_vec_q, 1 (default) = mul_mat_vec_q_dense_p40 with a slot a thread, 2 / 4 = with
-// two / four slots (a block of weights) a thread
+// GGML_CUDA_P40_DENSE: 0 (default) = mul_mat_vec_q, 1 = mul_mat_vec_q_dense_p40 with a slot a thread, 2 / 4 = with
+// two / four slots (a block of weights) a thread. Off by default: measured on a P40 a tenth of the speed
+// of mul_mat_vec_q in every shape.
 static int & mmvq_dense_p40_mode() {
-    static int mode = getenv("GGML_CUDA_P40_DENSE") ? atoi(getenv("GGML_CUDA_P40_DENSE")) : 1;
+    static int mode = getenv("GGML_CUDA_P40_DENSE") ? atoi(getenv("GGML_CUDA_P40_DENSE")) : 0;
     return mode;
 }
 
@@ -4178,7 +4184,8 @@ static bool ggml_cuda_mul_mat_vec_q_tier_p40_supported(const ggml_tensor * up_lo
 
 static void ggml_cuda_mul_mat_vec_q_tier_p40(ggml_backend_cuda_context & ctx, const ggml_tensor * up_lo, const ggml_tensor * up_hi,
         const ggml_tensor * gate_lo, const ggml_tensor * gate_hi, ggml_tensor * dst,
-        const ggml_tensor * lookup_lo, const ggml_tensor * lookup_hi) {
+        const ggml_tensor * lookup_lo, const ggml_tensor * lookup_hi,
+        const ggml_tensor * routed = nullptr) {
     GGML_ASSERT(ggml_cuda_mul_mat_vec_q_tier_p40_supported(up_lo, up_hi, gate_lo, gate_hi, dst));
     const int64_t n_used = dst->ne[1];
     const int64_t n_tok  = dst->ne[2];
@@ -4206,14 +4213,21 @@ static void ggml_cuda_mul_mat_vec_q_tier_p40(ggml_backend_cuda_context & ctx, co
     const char * x_q8_1 = mmvq_src1_q8_1(ctx, x, x_q8_1_pool);
 
     const int64_t s11 = GGML_PAD(x->ne[0], MATRIX_ROW_PADDING) / QK8_1;
+        // GGML_CUDA_P40_FUSE: the routed ids as the router wrote them (a view with a stride), when the copy that made
+    // them contiguous for the lookups was not run; the same ids
+    GGML_ASSERT(routed == nullptr || (lookup_lo != nullptr && lookup_hi != nullptr && routed->type == GGML_TYPE_I32 &&
+        routed->nb[0] == sizeof(int32_t) && routed->nb[1] % sizeof(int32_t) == 0 &&
+        routed->ne[0] == n_used && ggml_nelements(routed) == n_used*n_tok));
+    const int64_t routed_stride = routed ? routed->nb[1] / sizeof(int32_t) : 0;
     mul_mat_vec_q_tier_p40_launch<GGML_TYPE_T3_7, GGML_TYPE_P5_4>(
         w_lo->data, w_hi->data, gate_lo ? gate_lo->src[0]->data : nullptr, gate_hi ? gate_hi->src[0]->data : nullptr,
-        x_q8_1, (const int32_t *) (lookup_lo ? lookup_lo->src[1]->data : ids_lo->data),
-        (const int32_t *) (lookup_hi ? lookup_hi->src[1]->data : ids_hi->data), (float *) dst->data,
+        x_q8_1, (const int32_t *) (routed ? routed->data : lookup_lo ? lookup_lo->src[1]->data : ids_lo->data),
+        (const int32_t *) (routed ? routed->data : lookup_hi ? lookup_hi->src[1]->data : ids_hi->data), (float *) dst->data,
         x->ne[0] / QK_T3_7, dst->ne[0], n_used, n_tok,
         w_lo->nb[2] / sizeof(block_t3_7), w_hi->nb[2] / sizeof(block_p5_4),
         x->ne[1], x->ne[1]*s11, s11, dst->nb[2] / sizeof(float), dst->nb[1] / sizeof(float),
-        lookup_lo ? n_used : ids_lo->nb[1] / sizeof(int32_t), lookup_hi ? n_used : ids_hi->nb[1] / sizeof(int32_t),
+        routed ? routed_stride : lookup_lo ? n_used : ids_lo->nb[1] / sizeof(int32_t),
+        routed ? routed_stride : lookup_hi ? n_used : ids_hi->nb[1] / sizeof(int32_t),
         lookup_lo ? (const float *) lookup_lo->src[0]->data : nullptr, lookup_hi ? (const float *) lookup_hi->src[0]->data : nullptr,
         lookup_lo ? lookup_lo->src[0]->nb[1] / sizeof(float) : 0, lookup_hi ? lookup_hi->src[0]->nb[1] / sizeof(float) : 0,
         ctx.stream());
@@ -4229,14 +4243,22 @@ bool ggml_cuda_mul_mat_vec_q_tier_any_supported(const ggml_tensor * up_lo, const
            (gate_lo == nullptr && ggml_cuda_mul_mat_q_tier_supported(up_lo, up_hi, dst));
 }
 
+bool ggml_cuda_mul_mat_vec_q_tier_routed_supported(const ggml_tensor * up_lo, const ggml_tensor * up_hi,
+        const ggml_tensor * gate_lo, const ggml_tensor * gate_hi, const ggml_tensor * dst) {
+    return ggml_cuda_mul_mat_vec_q_tier_p40_supported(up_lo, up_hi, gate_lo, gate_hi, dst);
+}
+
 void ggml_cuda_mul_mat_vec_q_tier_any(ggml_backend_cuda_context & ctx, const ggml_tensor * up_lo, const ggml_tensor * up_hi,
         const ggml_tensor * gate_lo, const ggml_tensor * gate_hi, ggml_tensor * dst,
-        const ggml_tensor * lookup_lo, const ggml_tensor * lookup_hi) {
+        const ggml_tensor * lookup_lo, const ggml_tensor * lookup_hi, const ggml_tensor * routed) {
     // the fork's kernel wherever it applies (its path is unchanged), the generic-layout one elsewhere
     if (ggml_cuda_mul_mat_vec_q_tier_p40_supported(up_lo, up_hi, gate_lo, gate_hi, dst)) {
         // Pascal, T3_7 beside P5_4
-        ggml_cuda_mul_mat_vec_q_tier_p40(ctx, up_lo, up_hi, gate_lo, gate_hi, dst, lookup_lo, lookup_hi);
-    } else if (ggml_cuda_mul_mat_vec_q_tier_supported(up_lo, up_hi, gate_lo, gate_hi, dst)) {
+        ggml_cuda_mul_mat_vec_q_tier_p40(ctx, up_lo, up_hi, gate_lo, gate_hi, dst, lookup_lo, lookup_hi, routed);
+        return;
+    }
+    GGML_ASSERT(routed == nullptr);
+    if (ggml_cuda_mul_mat_vec_q_tier_supported(up_lo, up_hi, gate_lo, gate_hi, dst)) {
         ggml_cuda_mul_mat_vec_q_tier(ctx, up_lo, up_hi, gate_lo, gate_hi, dst, lookup_lo, lookup_hi);
     } else if (ggml_cuda_mul_mat_vec_q_tier_gen_supported(up_lo, up_hi, gate_lo, gate_hi, dst)) {
         ggml_cuda_mul_mat_vec_q_tier_gen(ctx, up_lo, up_hi, gate_lo, gate_hi, dst, lookup_lo, lookup_hi);

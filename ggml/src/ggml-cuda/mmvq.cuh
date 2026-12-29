@@ -32,9 +32,21 @@ void ggml_cuda_mul_mat_vec_q_tier_gen(ggml_backend_cuda_context & ctx, const ggm
 // either tier kernel: the fork's where it applies, else the generic-layout one
 bool ggml_cuda_mul_mat_vec_q_tier_any_supported(const ggml_tensor * up_lo, const ggml_tensor * up_hi,
     const ggml_tensor * gate_lo, const ggml_tensor * gate_hi, const ggml_tensor * dst);
+// routed (GGML_CUDA_P40_FUSE): the routed ids as a view with a stride, read in place of src[1] of the two lookups; only
+// where ggml_cuda_mul_mat_vec_q_tier_routed_supported
 void ggml_cuda_mul_mat_vec_q_tier_any(ggml_backend_cuda_context & ctx, const ggml_tensor * up_lo, const ggml_tensor * up_hi,
     const ggml_tensor * gate_lo, const ggml_tensor * gate_hi, ggml_tensor * dst,
-    const ggml_tensor * lookup_lo = nullptr, const ggml_tensor * lookup_hi = nullptr);
+    const ggml_tensor * lookup_lo = nullptr, const ggml_tensor * lookup_hi = nullptr, const ggml_tensor * routed = nullptr);
+bool ggml_cuda_mul_mat_vec_q_tier_routed_supported(const ggml_tensor * up_lo, const ggml_tensor * up_hi,
+    const ggml_tensor * gate_lo, const ggml_tensor * gate_hi, const ggml_tensor * dst);
+
+// GGML_CUDA_P40_FUSE (default 1; 0 = as before): fewer launches of small kernels with the same
+// values. The q8_1 form of rows of 2560 from the RMS_NORM -> MUL kernel and of columns of 640 from the rotation
+// kernel (no quantize_q8_1 launch), and no copy of the routed ids in front of the lookups of the tiered stacks.
+static inline bool ggml_cuda_p40_fuse() {
+    static const bool on = getenv("GGML_CUDA_P40_FUSE") == nullptr || atoi(getenv("GGML_CUDA_P40_FUSE")) != 0;
+    return on;
+}
 
 // fork: the tier paths at 2-8 tokens (mul_mat_vec_q_tier_moe) and in MMQ (mul_mat_q_tier, one pair, 9 tokens and
 // more; defined in mmq.cu), the shapes both take, and the call counters (printed at exit with GGML_CUDA_TIER_STATS set).
