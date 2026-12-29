@@ -1859,10 +1859,69 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
             return nullptr;
         }
 
+        // a graph of another shape (a decode step, the n_kv-wide mask below LLAMA_KV_ROWS_MIN_KV, the
+        // side stream nodes of CUDA graphs) replaces the allocation plan reserved for the worst case prompt graph. the
+        // prompt graphs that follow grow with the cache (k-pool tensors), so each of them would re-plan the allocation.
+        // when a prompt ubatch re-plans, reserve the worst case prompt graph again: the next ones then fit
+        // LLAMA_PROMPT_RERESERVE=0 disables this, LLAMA_REALLOC_DEBUG=1 logs every re-plan with its time
+        static const bool rereserve_on  = getenv("LLAMA_PROMPT_RERESERVE") == nullptr || atoi(getenv("LLAMA_PROMPT_RERESERVE")) != 0;
+        static const bool realloc_debug = getenv("LLAMA_REALLOC_DEBUG") != nullptr && atoi(getenv("LLAMA_REALLOC_DEBUG")) != 0;
+
+        const int32_t n_reallocs_0 = n_reallocs_same + n_reallocs_diff;
+        const int64_t t_alloc_0    = ggml_time_us();
+
         if (!ggml_backend_sched_alloc_graph(sched.get(), gf)) {
             LLAMA_LOG_ERROR("%s: failed to allocate graph\n", __func__);
             ret = GGML_STATUS_ALLOC_FAILED;
             return nullptr;
+        }
+
+        const bool replanned = n_reallocs_same + n_reallocs_diff != n_reallocs_0;
+        const int64_t t_alloc_1 = ggml_time_us();
+
+        bool rereserved = false;
+        bool refit      = false;
+        if (replanned && rereserve_on && memory && gtype == LLM_GRAPH_TYPE_DEFAULT && ubatch.n_tokens > 8) {
+            if (rereserve_skip > 0) {
+                rereserve_skip--;
+            } else {
+                const auto mctx_full = memory->init_full();
+                const uint32_t n_tokens_r  = std::min(cparams.n_ctx, cparams.n_ubatch);
+                const uint32_t n_outputs_r = std::min(n_tokens_r, cparams.n_outputs_max);
+                const auto     save_n_out  = this->n_outputs;
+                if (mctx_full && graph_reserve(n_tokens_r, cparams.n_seq_max, n_outputs_r, mctx_full.get())) {
+                    rereserved = true;
+                }
+                this->n_outputs = save_n_out;
+
+                // graph_reserve reset the scheduler and the previous results: build and allocate this ubatch again
+                res = get_gf_res_prev();
+                res->reset();
+                ggml_backend_sched_reset(sched.get());
+                ggml_backend_sched_set_eval_callback(sched.get(), cparams.cb_eval, cparams.cb_eval_user_data);
+                gf = model.build_graph(gparams);
+                if (!gf) {
+                    LLAMA_LOG_ERROR("%s: failed to initialize graph\n", __func__);
+                    ret = GGML_STATUS_FAILED;
+                    return nullptr;
+                }
+                const int32_t n_reallocs_1 = n_reallocs_same + n_reallocs_diff;
+                if (!ggml_backend_sched_alloc_graph(sched.get(), gf)) {
+                    LLAMA_LOG_ERROR("%s: failed to allocate graph\n", __func__);
+                    ret = GGML_STATUS_ALLOC_FAILED;
+                    return nullptr;
+                }
+                refit = rereserved && n_reallocs_same + n_reallocs_diff == n_reallocs_1;
+                if (!refit) {
+                    // this graph does not fit the worst case plan (another shape): do not try at the next re-plans
+                    rereserve_skip = 8;
+                }
+            }
+        }
+        if (replanned && realloc_debug) {
+            LLAMA_LOG_WARN("%s: re-plan: n_tokens = %d, nodes = %d, alloc %.1f ms, rereserved = %d, fits = %d, total %.1f ms, n_same = %d, n_diff = %d\n",
+                    __func__, (int) ubatch.n_tokens, ggml_graph_n_nodes(gf), (t_alloc_1 - t_alloc_0)/1000.0, rereserved, refit,
+                    (ggml_time_us() - t_alloc_0)/1000.0, n_reallocs_same, n_reallocs_diff);
         }
 
         gf_res_prev_active = res;

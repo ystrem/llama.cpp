@@ -3129,6 +3129,32 @@ static bool ggml_cuda_graph_debug_enabled() {
     return enabled;
 }
 
+// a prompt ubatch runs a few large kernels, so a CUDA graph saves no launch time there. Its side
+// stream regions also add allocation dependency nodes, and a graph with another node count replaces the allocation plan
+// reserved for the worst case prompt graph: every later prompt ubatch (its k-pool tensors grow) then re-plans it.
+// GGML_CUDA_GRAPHS_MAX_BATCH: most query rows of an attention for which CUDA graphs and the side stream are used,
+// 0 = no limit. default 8 with GGML_CUDA_GRAPHS_PASCAL, else no limit
+static bool ggml_cuda_graph_big_batch_node(const ggml_tensor * node) {
+    static const int64_t max_batch = [] {
+        const char * e = getenv("GGML_CUDA_GRAPHS_MAX_BATCH");
+        if (e != nullptr) {
+            return (int64_t) atoll(e);
+        }
+        const char * p = getenv("GGML_CUDA_GRAPHS_PASCAL");
+        return (int64_t) (p != nullptr && atoi(p) != 0 ? 8 : 0);
+    }();
+    return max_batch > 0 && node->op == GGML_OP_FLASH_ATTN_EXT && node->src[0] != nullptr && node->src[0]->ne[1] > max_batch;
+}
+
+static bool ggml_cuda_graph_big_batch(const ggml_cgraph * cgraph) {
+    for (int i = 0; i < cgraph->n_nodes; i++) {
+        if (ggml_cuda_graph_big_batch_node(cgraph->nodes[i])) {
+            return true;
+        }
+    }
+    return false;
+}
+
 static bool ggml_cuda_graph_check_compability(ggml_cgraph * cgraph) {
 
     bool use_cuda_graph = true;
@@ -3154,24 +3180,11 @@ static bool ggml_cuda_graph_check_compability(ggml_cgraph * cgraph) {
             }
         }
 
-        // a prompt ubatch runs a few large kernels, so a CUDA graph saves no launch time there, and with
-        // the row lists of the sparse attention its shapes stay constant, so it would be captured and instantiated
-        // GGML_CUDA_GRAPHS_MAX_BATCH: most query rows of an attention for which the graph is used, 0 = no limit
-        // default 8 with GGML_CUDA_GRAPHS_PASCAL, else no limit
-        if (node->op == GGML_OP_FLASH_ATTN_EXT && node->src[0] != nullptr) {
-            static const int64_t max_batch = [] {
-                const char * e = getenv("GGML_CUDA_GRAPHS_MAX_BATCH");
-                if (e != nullptr) {
-                    return (int64_t) atoll(e);
-                }
-                const char * p = getenv("GGML_CUDA_GRAPHS_PASCAL");
-                return (int64_t) (p != nullptr && atoi(p) != 0 ? 8 : 0);
-            }();
-            if (max_batch > 0 && node->src[0]->ne[1] > max_batch) {
-                use_cuda_graph = false;
-                if (ggml_cuda_graph_debug_enabled()) {
-                    GGML_LOG_DEBUG("%s: disabling CUDA graphs for a batch of %lld rows\n", __func__, (long long) node->src[0]->ne[1]);
-                }
+        // see ggml_cuda_graph_big_batch
+        if (ggml_cuda_graph_big_batch_node(node)) {
+            use_cuda_graph = false;
+            if (ggml_cuda_graph_debug_enabled()) {
+                GGML_LOG_DEBUG("%s: disabling CUDA graphs for a batch of %lld rows\n", __func__, (long long) node->src[0]->ne[1]);
             }
         }
 
@@ -3872,7 +3885,7 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
 #endif
 
 #ifdef USE_CUDA_GRAPH
-    if (use_cuda_graph && ggml_cuda_side_stream_enabled()) {
+    if (use_cuda_graph && ggml_cuda_side_stream_enabled() && !ggml_cuda_graph_big_batch(cgraph)) {
         ggml_cuda_side_optimize(cuda_ctx->cuda_graph(graph_key), cgraph, params);
     }
 #endif
