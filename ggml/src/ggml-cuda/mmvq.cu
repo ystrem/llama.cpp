@@ -3184,6 +3184,313 @@ static void mul_mat_vec_q_tier_moe_launch(
     }
 }
 
+// ---- the tiered group on Pascal (mul_mat_vec_q_tier_p40), 1 to MMVQ's batch limit of tokens
+//
+// T3_7 beside P5_4, rows of 640 or 2560 weights (1 or 4 blocks of 640 weights, K = 20 or 80 chunks of 32 weights).
+// The kernels this replaces give a chunk to a lane of a warp and a row (or two) to a block: with K = 20 or 80 a pass
+// of the K loop leaves 12 of 32 lanes without work (two warps at one token: 44 of 64, then 48 of 64), every thread
+// pays the 64-bit index arithmetic of the general kernel, and at one token the group is six launches. Pascal has no
+// 32-bit integer multiply (two or three XMAD each), so these launches are paced by instructions (measured on a P40:
+// 43-157 GB/s of weights of 317).
+// Here a block is one warp and 160 chunks: 8 rows of one block or 2 rows of four, 5 passes of the warp, no idle lane;
+// offsets are 32-bit and the divisions are multiplies by a constant. A chunk's term (scale product, integer sum) goes
+// to shared memory, and the warp then makes each row's sum in the order of the launches replaced: lane x holds the
+// fma chain of the chunks x, x + 32, .. (one warp a token: mul_mat_vec_q_moe / mul_mat_vec_q_tier_moe) or, at one
+// token, the two chains of mul_mat_vec_q's two warps (even and odd passes) and their sum; then warp_reduce_sum. The
+// result is the float those launches make (the ADD of the other stack's 0.0f is the sum itself; with the gate, the
+// GLU op's value silu(gate) * up).
+// Measured with nastroje/kbench on a P40 (us a launch, 10 experts, synthetic data in the model's shapes; pack-w1):
+// gate + up 1 token 119.8 -> 47.5, 3 tokens 174.6 -> 132.3; down 1 token 105.1 -> 33.0, 3 tokens 144.6 -> 90.0.
+// (A first layout - a row a thread, straight-line code for constant chunk indices, 21 to 41 thousand instructions a
+// kernel - had fewer instructions a chunk and ran 1.5 to 7 times slower than the launches replaced.)
+
+// x / 5 for x < 40; 3^r for r = 0 .. 4
+static __device__ __forceinline__ uint32_t mmvq_p40_div5(const uint32_t x) { return (x*13u) >> 6; }
+static __device__ __forceinline__ uint32_t mmvq_p40_pow3(const uint32_t r) { return r == 4u ? 81u : ((0x1B090301u >> (8u*r)) & 0xFFu); }
+
+// t3_7_decode_chunk (common.cuh) with the side trits' byte and multiplier from multiplies and shifts, the same ints
+template <bool signed_codes>
+static __device__ __forceinline__ void t3_7_decode_chunk_p40(const uint8_t * __restrict__ b, const uint32_t c, int * __restrict__ v) {
+    const uint32_t W = *(const uint32_t *) (b + 20 + 4*c);
+    const uint32_t V = *(const uint16_t *) (b + 100 + 2*c);
+    uint32_t dw[8];
+    const uint32_t e = W & 0x00FF00FFu;
+    const uint32_t o = (W >> 8) & 0x00FF00FFu;
+    uint32_t prev = 0;
+#pragma unroll
+    for (int i = 0; i < 5; ++i) {
+        const uint32_t m = i == 0 ? 3u : (i == 1 ? 9u : (i == 2 ? 27u : (i == 3 ? 81u : 243u)));
+        const uint32_t p = __byte_perm(e*m, o*m, 0x7351);
+        dw[i] = p - 3u*prev;
+        prev = p;
+    }
+    const uint32_t x0 = V & 0xFFu;
+    const uint32_t x1 = (V >> 8) & 0xFFu;
+    dw[5] = __byte_perm(x0*(3u | (9u << 16)), x0*(27u | (81u << 16)), 0x7531) * 0xFFFFFD01u;
+    dw[6] = __byte_perm(x1*(3u | (9u << 16)), x1*(27u | (81u << 16)), 0x7531) * 0xFFFFFD01u;
+    const uint32_t l0 = 2u*c;
+    const uint32_t l1 = l0 + 1u;
+    const uint32_t q0 = mmvq_p40_div5(l0);
+    const uint32_t q1 = mmvq_p40_div5(l1);
+    const uint32_t s0 = b[140 + q0];
+    const uint32_t s1 = b[140 + q1];
+    const uint32_t m0 = mmvq_p40_pow3(l0 - 5u*q0);
+    const uint32_t m1 = mmvq_p40_pow3(l1 - 5u*q1);
+    const uint32_t t28 = (((x0*81u) & 0xFFu)*3u) >> 8;
+    const uint32_t t29 = (((x1*81u) & 0xFFu)*3u) >> 8;
+    const uint32_t t30 = (((s0*m0) & 0xFFu)*3u) >> 8;
+    const uint32_t t31 = (((s1*m1) & 0xFFu)*3u) >> 8;
+    dw[7] = t28 | (t29 << 8) | (t30 << 16) | (t31 << 24);
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        v[i] = signed_codes ? (int) ((dw[i] + 0x7F7F7F7Fu) ^ 0x80808080u) : (int) dw[i];
+    }
+}
+
+// the activations of a chunk: read once for the up and the gate projection
+struct mmvq_tier_p40_y {
+    int   u[8];
+    float d;
+};
+
+static __device__ __forceinline__ mmvq_tier_p40_y mmvq_tier_p40_load_y(const block_q8_1 * __restrict__ y, const uint32_t ch) {
+    mmvq_tier_p40_y r;
+    const block_q8_1 * by = y + ch;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        r.u[i] = get_int_b4(by->qs, i);
+    }
+    r.d = __low2float(by->ds);
+    return r;
+}
+
+// the term of chunk ch of a row (row: its first block): vec_dot_t3_7_q8_1 / vec_dot_p5_4_q8_1 make d * ds * sumi and
+// the kernels add it to the lane's sum, an FMUL and an FFMA; here p = d * ds and s = sumi for that FFMA
+template <ggml_type type, int K>
+static __device__ __forceinline__ void mmvq_tier_p40_term(
+        const uint8_t * __restrict__ row, const uint32_t ch, const mmvq_tier_p40_y & y, float & p, float & s) {
+    uint32_t blk = 0;
+    uint32_t c   = ch;
+    if constexpr (K > 20) {
+        blk = (ch*3277u) >> 16; // ch / 20 for ch < 160
+        c   = ch - 20u*blk;
+    }
+    int v[8];
+    if constexpr (type == GGML_TYPE_T3_7) {
+        const uint8_t * b = row + blk*(uint32_t) sizeof(block_t3_7);
+        t3_7_decode_chunk_p40<true>(b, c, v);
+        int sumi = 0;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            sumi = ggml_cuda_dp4a(v[i], y.u[i], sumi);
+        }
+        const float d = ((const half *) b)[c >> 1];
+        p = d * y.d;
+        s = (float) sumi;
+    } else {
+        static_assert(type == GGML_TYPE_P5_4, "mmvq_tier_p40_term: type");
+        const uint8_t * b = row + blk*(uint32_t) sizeof(block_p5_4);
+        p5_4_unpack_chunk(b, (int) c, v);
+        int sumi = 0;
+        int suma = 0;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            sumi = ggml_cuda_dp4a(v[i], y.u[i], sumi);
+            suma = ggml_cuda_dp4a(0x01010101, y.u[i], suma);
+        }
+        const float d = ((const half *) b)[c >> 1];
+        p = d * y.d;
+        s = (float) (sumi - 2*suma);
+    }
+}
+
+template <ggml_type type, int K>
+static constexpr __host__ __device__ uint32_t mmvq_tier_p40_row_bytes() {
+    return (uint32_t) ((K/20)*(type == GGML_TYPE_T3_7 ? sizeof(block_t3_7) : sizeof(block_p5_4)));
+}
+
+template <int K>
+static constexpr __host__ __device__ bool mmvq_tier_p40_div_ok() {
+    constexpr uint32_t m = 65536u/K + 1u;
+    for (uint32_t g = 0; g < 160; ++g) {
+        if (((g*m) >> 16) != g/K || ((g*3277u) >> 16) != g/20u) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// the sum of a row from the terms in shared memory, in the order of the launches replaced
+template <int K, bool two_warps>
+static __device__ __forceinline__ float mmvq_tier_p40_row_sum(const float * q) {
+    float a0 = 0.0f;
+    float a1 = 0.0f;
+    int   it = 0;
+#pragma unroll
+    for (uint32_t i = threadIdx.x; i < (uint32_t) K; i += 32u, ++it) {
+        const float p = q[2u*i];
+        const float s = q[2u*i + 1u];
+        if (two_warps && (it & 1)) { a1 = fmaf(p, s, a1); } else { a0 = fmaf(p, s, a0); }
+    }
+    const float t = two_warps ? a0 + a1 : a0;
+    return warp_reduce_sum<32>(t);
+}
+
+// the 160 chunks of a block: the rows row0 .. row0 + 160/K - 1 of one expert
+template <ggml_type type, int K, bool two_warps, bool glu>
+static __device__ __forceinline__ void mmvq_tier_p40_rows(
+        const uint8_t * __restrict__ up, const uint8_t * __restrict__ gate, const block_q8_1 * __restrict__ y,
+        const uint32_t nrows, const uint32_t row0, float * __restrict__ dst, float * sm) {
+    constexpr uint32_t rb = mmvq_tier_p40_row_bytes<type, K>();
+    constexpr uint32_t R  = 160/K;
+    constexpr uint32_t dm = 65536u/K + 1u;
+    static_assert(160 % K == 0 && (mmvq_tier_p40_div_ok<K>()), "mmvq_tier_p40_rows: layout");
+
+    for (uint32_t pass = 0; pass < 5; ++pass) {
+        const uint32_t g   = 32u*pass + threadIdx.x;
+        const uint32_t r   = (g*dm) >> 16;
+        const uint32_t ch  = g - r*K;
+        // a row past the end reads the last row and writes nothing
+        const uint32_t off = min(row0 + r, nrows - 1u)*rb;
+        const mmvq_tier_p40_y yc = mmvq_tier_p40_load_y(y, ch);
+        float p, s;
+        mmvq_tier_p40_term<type, K>(up + off, ch, yc, p, s);
+        float * q = sm + 2u*(r*K + ch);
+        q[0] = p;
+        q[1] = s;
+        if constexpr (glu) {
+            mmvq_tier_p40_term<type, K>(gate + off, ch, yc, p, s);
+            q += 2u*R*K;
+            q[0] = p;
+            q[1] = s;
+        }
+    }
+    __syncthreads();
+    for (uint32_t r = 0; r < R; ++r) {
+        const float t = mmvq_tier_p40_row_sum<K, two_warps>(sm + 2u*r*K);
+        if constexpr (glu) {
+            const float gt = mmvq_tier_p40_row_sum<K, two_warps>(sm + 2u*(R + r)*K);
+            if (threadIdx.x == 0 && row0 + r < nrows) {
+                // the GLU op's expression (unary_gated_op_kernel with op_silu: op(gate) * up)
+                dst[row0 + r] = ggml_cuda_op_silu_single(gt) * t;
+            }
+        } else {
+            if (threadIdx.x == 0 && row0 + r < nrows) {
+                dst[row0 + r] = t;
+            }
+        }
+    }
+}
+
+// grid: 160/K rows a block, the slots, the tokens; block: one warp.
+// The offsets into a stack are 32-bit (the caller checks the stacks' sizes); rows of NB blocks, one after the other.
+template <ggml_type type_lo, ggml_type type_hi, int NB, bool two_warps, bool glu>
+__launch_bounds__(ggml_cuda_get_physical_warp_size(), 1)
+static __global__ void mul_mat_vec_q_tier_p40(
+        const void * up_lo_ptr, const void * up_hi_ptr, const void * gate_lo_ptr, const void * gate_hi_ptr,
+        const void * vy_ptr, const int32_t * ids_lo_ptr, const int32_t * ids_hi_ptr, float * dst_ptr,
+        const uint3 nchannels_y, const uint32_t nrows_x,
+        const uint32_t stride_channel_lo, const uint32_t stride_channel_hi,
+        const uint32_t stride_col_y, const uint32_t stride_col_dst, const uint32_t stride_channel_y,
+        const uint32_t stride_channel_dst, const uint32_t ids_stride_lo, const uint32_t ids_stride_hi,
+        const float * map_lo_ptr, const float * map_hi_ptr, const uint32_t stride_map_lo, const uint32_t stride_map_hi) {
+    constexpr int      K = 20*NB;
+    constexpr uint32_t R = 160/K;
+    static_assert(ggml_cuda_get_physical_warp_size() == 32, "mul_mat_vec_q_tier_p40: warp size");
+    static_assert(type_lo == GGML_TYPE_T3_7 && type_hi == GGML_TYPE_P5_4, "mul_mat_vec_q_tier_p40: types");
+    __shared__ float sm[2*(glu ? 2 : 1)*R*K];
+
+    const uint32_t token_idx   = blockIdx.z;
+    const uint32_t channel_dst = blockIdx.y;
+    const uint32_t row0        = R*blockIdx.x;
+
+    ggml_cuda_pdl_sync();
+    // as mul_mat_vec_q_tier_moe: with a map, the ids are the routed expert ids and the row of each stack (or -1) is
+    // looked up here
+    const int32_t id_lo  = ids_lo_ptr[channel_dst + token_idx*ids_stride_lo];
+    const int32_t id_hi  = ids_hi_ptr[channel_dst + token_idx*ids_stride_hi];
+    const int32_t row_lo = map_lo_ptr ? (int32_t) map_lo_ptr[id_lo*stride_map_lo] : id_lo;
+    const int32_t row_hi = map_hi_ptr ? (int32_t) map_hi_ptr[id_hi*stride_map_hi] : id_hi;
+    float * dst = dst_ptr + channel_dst*stride_channel_dst + token_idx*stride_col_dst;
+
+    if (row_lo < 0 && row_hi < 0) {
+        // in neither stack: the zero rows of a skipped slot
+        if (threadIdx.x < R && row0 + threadIdx.x < nrows_x) {
+            dst[row0 + threadIdx.x] = 0.0f;
+        }
+        return;
+    }
+
+    const uint32_t channel_y = fastmodulo(channel_dst, nchannels_y);
+    const block_q8_1 * y = ((const block_q8_1 *) vy_ptr) + channel_y*stride_channel_y + token_idx*stride_col_y;
+
+    if (row_lo >= 0) {
+        const size_t e = (size_t) ((uint32_t) row_lo*stride_channel_lo*(uint32_t) sizeof(block_t3_7));
+        mmvq_tier_p40_rows<type_lo, K, two_warps, glu>((const uint8_t *) up_lo_ptr + e,
+            glu ? (const uint8_t *) gate_lo_ptr + e : nullptr, y, nrows_x, row0, dst, sm);
+    } else {
+        const size_t e = (size_t) ((uint32_t) row_hi*stride_channel_hi*(uint32_t) sizeof(block_p5_4));
+        mmvq_tier_p40_rows<type_hi, K, two_warps, glu>((const uint8_t *) up_hi_ptr + e,
+            glu ? (const uint8_t *) gate_hi_ptr + e : nullptr, y, nrows_x, row0, dst, sm);
+    }
+}
+
+// GGML_CUDA_P40_EXPERT: 0 = the launches of the fork (separate at one token, mul_mat_vec_q_tier_moe at 2 and more),
+// 1 (default) = mul_mat_vec_q_tier_p40, 2 = the fork's generic-layout tier kernel at one token on Pascal as well
+// (mul_mat_vec_q_tier_gen: the fused launches without the new layout)
+static int mmvq_tier_p40_mode() {
+    static const int mode = getenv("GGML_CUDA_P40_EXPERT") ? atoi(getenv("GGML_CUDA_P40_EXPERT")) : 1;
+    return mode;
+}
+
+template <ggml_type type_lo, ggml_type type_hi>
+static void mul_mat_vec_q_tier_p40_launch(
+        const void * up_lo, const void * up_hi, const void * gate_lo, const void * gate_hi,
+        const void * vy, const int32_t * ids_lo, const int32_t * ids_hi, float * dst,
+        const int64_t nblocks_row, const int64_t nrows_x, const int64_t nchannels_dst, const int64_t ncols_dst,
+        const int64_t stride_channel_lo, const int64_t stride_channel_hi,
+        const int64_t nchannels_y, const int64_t stride_col_y, const int64_t stride_channel_y,
+        const int64_t stride_col_dst, const int64_t stride_channel_dst, const int64_t ids_stride_lo, const int64_t ids_stride_hi,
+        const float * map_lo, const float * map_hi, const int64_t stride_map_lo, const int64_t stride_map_hi,
+        cudaStream_t stream) {
+    const uint3 nchannels_y_fd = init_fastdiv_values(nchannels_y);
+    const int64_t rows_per_block = 160 / (20*nblocks_row);
+    const dim3  block_nums((nrows_x + rows_per_block - 1) / rows_per_block, nchannels_dst, ncols_dst);
+    const dim3  block_dims(32, 1);
+    const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(block_nums, block_dims, 0, stream);
+
+    const auto launch = [&](auto nb_tag, auto two_tag, auto glu_tag) {
+        constexpr int  c_nb  = decltype(nb_tag)::value;
+        constexpr bool c_two = decltype(two_tag)::value;
+        constexpr bool c_glu = decltype(glu_tag)::value;
+        ggml_cuda_kernel_launch(mul_mat_vec_q_tier_p40<type_lo, type_hi, c_nb, c_two, c_glu>, launch_params,
+            up_lo, up_hi, gate_lo, gate_hi, vy, ids_lo, ids_hi, dst, nchannels_y_fd, (uint32_t) nrows_x,
+            (uint32_t) stride_channel_lo, (uint32_t) stride_channel_hi,
+            (uint32_t) stride_col_y, (uint32_t) stride_col_dst, (uint32_t) stride_channel_y, (uint32_t) stride_channel_dst,
+            (uint32_t) ids_stride_lo, (uint32_t) ids_stride_hi,
+            map_lo, map_hi, (uint32_t) stride_map_lo, (uint32_t) stride_map_hi);
+    };
+    using i1 = std::integral_constant<int, 1>;
+    using i4 = std::integral_constant<int, 4>;
+    const bool glu = gate_lo != nullptr;
+    // one token: the sums of mul_mat_vec_q's two warps; 2 and more: of mul_mat_vec_q_moe's one warp a token
+    const bool two = ncols_dst == 1;
+    GGML_ASSERT(nblocks_row == 1 || nblocks_row == 4);
+    if (nblocks_row == 1) {
+        if (glu) {
+            two ? launch(i1{}, std::true_type{}, std::true_type{}) : launch(i1{}, std::false_type{}, std::true_type{});
+        } else {
+            two ? launch(i1{}, std::true_type{}, std::false_type{}) : launch(i1{}, std::false_type{}, std::false_type{});
+        }
+    } else {
+        if (glu) {
+            two ? launch(i4{}, std::true_type{}, std::true_type{}) : launch(i4{}, std::false_type{}, std::true_type{});
+        } else {
+            two ? launch(i4{}, std::true_type{}, std::false_type{}) : launch(i4{}, std::false_type{}, std::false_type{});
+        }
+    }
+}
+
 // ---- fork: the generic-layout tier path (mul_mat_vec_q_tier_gen) and the dispatch between it and the fork's tier kernel
 
 static bool mmvq_tier_gen_types(const ggml_type type_lo, const ggml_type type_hi) {
@@ -3200,7 +3507,10 @@ bool ggml_cuda_mul_mat_vec_q_tier_gen_supported(const ggml_tensor * up_lo, const
     const int device = ggml_cuda_get_device();
     const mmvq_parameter_table_id table_id = get_device_table_id(ggml_cuda_info().devices[device].cc);
     const int warp_size = ggml_cuda_info().devices[device].warp_size;
-    if (table_id != MMVQ_PARAMETERS_GENERIC || warp_size != 32 || (gate_lo == nullptr) != (gate_hi == nullptr)) {
+    // GGML_CUDA_P40_EXPERT=2 takes this kernel on Pascal as well (its launch and sums are those of
+    // the device's own mul_mat_vec_q there)
+    if ((table_id != MMVQ_PARAMETERS_GENERIC && !(table_id == MMVQ_PARAMETERS_PASCAL_DP4A && mmvq_tier_p40_mode() == 2)) ||
+            warp_size != 32 || (gate_lo == nullptr) != (gate_hi == nullptr)) {
         return false;
     }
 
@@ -3590,10 +3900,103 @@ void ggml_cuda_mul_mat_vec_q_tier_moe(ggml_backend_cuda_context & ctx, const ggm
     }
 }
 
+// ---- the tiered group on Pascal (see mul_mat_vec_q_tier_p40)
+
+static bool ggml_cuda_mul_mat_vec_q_tier_p40_supported(const ggml_tensor * up_lo, const ggml_tensor * up_hi,
+        const ggml_tensor * gate_lo, const ggml_tensor * gate_hi, const ggml_tensor * dst) {
+    if (mmvq_tier_p40_mode() != 1) {
+        return false;
+    }
+    const int device = ggml_cuda_get_device();
+    const int cc     = ggml_cuda_info().devices[device].cc;
+    const mmvq_parameter_table_id table_id = get_device_table_id(cc);
+    if (table_id != MMVQ_PARAMETERS_PASCAL_DP4A || ggml_cuda_info().devices[device].warp_size != 32 ||
+            !ggml_cuda_tier_group_shapes_ok(up_lo, up_hi, gate_lo, gate_hi, dst)) {
+        return false;
+    }
+    const ggml_tensor * w_lo = up_lo->src[0];
+    const ggml_tensor * w_hi = up_hi->src[0];
+    if (w_lo->type != GGML_TYPE_T3_7 || w_hi->type != GGML_TYPE_P5_4) {
+        return false;
+    }
+    // rows of 4 blocks (gate / up) or of one block (down), stored one after the other
+    const int64_t k = up_lo->src[1]->ne[0];
+    if (!(k == 4*QK_T3_7 || k == QK_T3_7) ||
+            w_lo->nb[1] != (size_t) (k / QK_T3_7) * sizeof(block_t3_7) || w_hi->nb[1] != (size_t) (k / QK_T3_7) * sizeof(block_p5_4) ||
+            w_lo->nb[2] % sizeof(block_t3_7) != 0 || w_hi->nb[2] % sizeof(block_p5_4) != 0) {
+        return false;
+    }
+    const int64_t n_tok = dst->ne[2];
+    for (const ggml_tensor * node : { up_lo, up_hi, gate_lo, gate_hi }) {
+        if (node == nullptr) {
+            continue;
+        }
+        // the kernel's offsets into a stack are 32-bit
+        if (ggml_nbytes(node->src[0]) > (size_t) UINT32_MAX) {
+            return false;
+        }
+        if (n_tok == 1) {
+            // the launch replaced is mul_mat_vec_q at one column: two warps on Pascal, whose sums the kernel makes
+            if (ggml_cuda_should_use_mmq_few(node->src[0], node->src[1], node->src[2], node, cc) ||
+                    calc_nwarps(node->src[0]->type, 1, table_id) != 2) {
+                return false;
+            }
+        } else if (!mmvq_tier_moe_product_ok(node, cc)) {
+            // 2 and more tokens: mul_mat_vec_q_moe, a warp a token
+            return false;
+        }
+    }
+    return true;
+}
+
+static void ggml_cuda_mul_mat_vec_q_tier_p40(ggml_backend_cuda_context & ctx, const ggml_tensor * up_lo, const ggml_tensor * up_hi,
+        const ggml_tensor * gate_lo, const ggml_tensor * gate_hi, ggml_tensor * dst,
+        const ggml_tensor * lookup_lo, const ggml_tensor * lookup_hi) {
+    GGML_ASSERT(ggml_cuda_mul_mat_vec_q_tier_p40_supported(up_lo, up_hi, gate_lo, gate_hi, dst));
+    const int64_t n_used = dst->ne[1];
+    const int64_t n_tok  = dst->ne[2];
+    ggml_cuda_tier_count(n_tok);
+
+    // a lookup that was not run: the kernel maps the routed ids (src[1] of the GET_ROWS) through the map (src[0])
+    for (const ggml_tensor * lookup : { lookup_lo, lookup_hi }) {
+        if (lookup != nullptr) {
+            const ggml_tensor * map = lookup->src[0];
+            const ggml_tensor * raw = lookup->src[1];
+            GGML_ASSERT(lookup->op == GGML_OP_GET_ROWS && map->type == GGML_TYPE_F32 && map->ne[0] == 1 &&
+                    map->nb[1] % sizeof(float) == 0 && raw->type == GGML_TYPE_I32 && ggml_is_contiguous(raw) &&
+                    ggml_nelements(raw) == n_used*n_tok);
+        }
+    }
+
+    const ggml_tensor * w_lo   = up_lo->src[0];
+    const ggml_tensor * w_hi   = up_hi->src[0];
+    const ggml_tensor * x      = up_lo->src[1];
+    const ggml_tensor * ids_lo = up_lo->src[2];
+    const ggml_tensor * ids_hi = up_hi->src[2];
+
+    // the input in the q8_1 form the launches replaced read (mmvq_src1_q8_1: cached or quantised the same way)
+    ggml_cuda_pool_alloc<char> x_q8_1_pool(ctx.pool());
+    const char * x_q8_1 = mmvq_src1_q8_1(ctx, x, x_q8_1_pool);
+
+    const int64_t s11 = GGML_PAD(x->ne[0], MATRIX_ROW_PADDING) / QK8_1;
+    mul_mat_vec_q_tier_p40_launch<GGML_TYPE_T3_7, GGML_TYPE_P5_4>(
+        w_lo->data, w_hi->data, gate_lo ? gate_lo->src[0]->data : nullptr, gate_hi ? gate_hi->src[0]->data : nullptr,
+        x_q8_1, (const int32_t *) (lookup_lo ? lookup_lo->src[1]->data : ids_lo->data),
+        (const int32_t *) (lookup_hi ? lookup_hi->src[1]->data : ids_hi->data), (float *) dst->data,
+        x->ne[0] / QK_T3_7, dst->ne[0], n_used, n_tok,
+        w_lo->nb[2] / sizeof(block_t3_7), w_hi->nb[2] / sizeof(block_p5_4),
+        x->ne[1], x->ne[1]*s11, s11, dst->nb[2] / sizeof(float), dst->nb[1] / sizeof(float),
+        lookup_lo ? n_used : ids_lo->nb[1] / sizeof(int32_t), lookup_hi ? n_used : ids_hi->nb[1] / sizeof(int32_t),
+        lookup_lo ? (const float *) lookup_lo->src[0]->data : nullptr, lookup_hi ? (const float *) lookup_hi->src[0]->data : nullptr,
+        lookup_lo ? lookup_lo->src[0]->nb[1] / sizeof(float) : 0, lookup_hi ? lookup_hi->src[0]->nb[1] / sizeof(float) : 0,
+        ctx.stream());
+}
+
 bool ggml_cuda_mul_mat_vec_q_tier_any_supported(const ggml_tensor * up_lo, const ggml_tensor * up_hi,
         const ggml_tensor * gate_lo, const ggml_tensor * gate_hi, const ggml_tensor * dst) {
     // fork: also 2-8 tokens, and MMQ for one pair (the GLU stays its own node there)
-    return ggml_cuda_mul_mat_vec_q_tier_supported(up_lo, up_hi, gate_lo, gate_hi, dst) ||
+    return ggml_cuda_mul_mat_vec_q_tier_p40_supported(up_lo, up_hi, gate_lo, gate_hi, dst) ||
+           ggml_cuda_mul_mat_vec_q_tier_supported(up_lo, up_hi, gate_lo, gate_hi, dst) ||
            ggml_cuda_mul_mat_vec_q_tier_gen_supported(up_lo, up_hi, gate_lo, gate_hi, dst) ||
            ggml_cuda_mul_mat_vec_q_tier_moe_supported(up_lo, up_hi, gate_lo, gate_hi, dst) ||
            (gate_lo == nullptr && ggml_cuda_mul_mat_q_tier_supported(up_lo, up_hi, dst));
@@ -3603,7 +4006,10 @@ void ggml_cuda_mul_mat_vec_q_tier_any(ggml_backend_cuda_context & ctx, const ggm
         const ggml_tensor * gate_lo, const ggml_tensor * gate_hi, ggml_tensor * dst,
         const ggml_tensor * lookup_lo, const ggml_tensor * lookup_hi) {
     // the fork's kernel wherever it applies (its path is unchanged), the generic-layout one elsewhere
-    if (ggml_cuda_mul_mat_vec_q_tier_supported(up_lo, up_hi, gate_lo, gate_hi, dst)) {
+    if (ggml_cuda_mul_mat_vec_q_tier_p40_supported(up_lo, up_hi, gate_lo, gate_hi, dst)) {
+        // Pascal, T3_7 beside P5_4
+        ggml_cuda_mul_mat_vec_q_tier_p40(ctx, up_lo, up_hi, gate_lo, gate_hi, dst, lookup_lo, lookup_hi);
+    } else if (ggml_cuda_mul_mat_vec_q_tier_supported(up_lo, up_hi, gate_lo, gate_hi, dst)) {
         ggml_cuda_mul_mat_vec_q_tier(ctx, up_lo, up_hi, gate_lo, gate_hi, dst, lookup_lo, lookup_hi);
     } else if (ggml_cuda_mul_mat_vec_q_tier_gen_supported(up_lo, up_hi, gate_lo, gate_hi, dst)) {
         ggml_cuda_mul_mat_vec_q_tier_gen(ctx, up_lo, up_hi, gate_lo, gate_hi, dst, lookup_lo, lookup_hi);
