@@ -3667,15 +3667,18 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
 
                 if (nodes_to_skip == GGML_CUDA_FUSE_SKIP_NODE) {
                     // the kernel of a later node does the work of this one
+                    ggml_cuda_p40_trace_add("skipped", node, nullptr);
                     continue;
                 }
 
                 if (computed_q8_1) {
+                    ggml_cuda_p40_trace_add("node+q8", node, nullptr);
                     q8_1_cache_wrote(i);
                     continue;
                 }
 
                 if (nodes_to_skip != 0) {
+                    ggml_cuda_p40_trace_add("fused", node, cgraph->nodes[i + nodes_to_skip]);
                     q8_1_cache_wrote(i + nodes_to_skip);
 #ifdef GGML_CUDA_DEBUG
                     const int last_fused = i + nodes_to_skip;
@@ -3703,6 +3706,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                 GGML_UNUSED(integrated);
 #endif  // NDEBUG
 
+                ggml_cuda_p40_trace_add("node", node, nullptr);
                 bool ok = ggml_cuda_compute_forward(*cuda_ctx, node);
                 if (!ok) {
                     GGML_LOG_ERROR("%s: op not supported %s (%s)\n", __func__, node->name, ggml_op_name(node->op));
@@ -3718,6 +3722,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
             if (side_state == 2) {
                 side_join();
             }
+            ggml_cuda_p40_trace_dump(n_nodes);
 #ifdef USE_CUDA_GRAPH
             if (!side_group_len.empty()) {
                 side_graph->side_group_len = std::move(side_group_len);

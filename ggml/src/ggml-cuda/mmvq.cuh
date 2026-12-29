@@ -71,3 +71,10 @@ void ggml_cuda_op_mul_mat_vec_q(
     const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst, const char * src0_dd_i, const float * src1_ddf_i,
     const char * src1_ddq_i, float * dst_dd_i, const int64_t row_low, const int64_t row_high, const int64_t src1_ncols,
     const int64_t src1_padded_row_size, cudaStream_t stream);
+
+// GGML_CUDA_P40_TRACE=n lists, for the first n evaluations of a graph of 1000 nodes or more, the
+// kernels of the graph by kind (a node computed alone, a fused group, a node whose kernel also wrote the q8_1 form, a
+// quantisation of a matvec's input) with tensor names' numbers replaced by N. Diagnostics only: nothing else changes.
+bool ggml_cuda_p40_trace_on();
+void ggml_cuda_p40_trace_add(const char * kind, const ggml_tensor * first, const ggml_tensor * last);
+void ggml_cuda_p40_trace_dump(int n_nodes);
