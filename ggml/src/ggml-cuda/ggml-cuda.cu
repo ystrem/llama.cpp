@@ -3154,6 +3154,27 @@ static bool ggml_cuda_graph_check_compability(ggml_cgraph * cgraph) {
             }
         }
 
+        // a prompt ubatch runs a few large kernels, so a CUDA graph saves no launch time there, and with
+        // the row lists of the sparse attention its shapes stay constant, so it would be captured and instantiated
+        // GGML_CUDA_GRAPHS_MAX_BATCH: most query rows of an attention for which the graph is used, 0 = no limit
+        // default 8 with GGML_CUDA_GRAPHS_PASCAL, else no limit
+        if (node->op == GGML_OP_FLASH_ATTN_EXT && node->src[0] != nullptr) {
+            static const int64_t max_batch = [] {
+                const char * e = getenv("GGML_CUDA_GRAPHS_MAX_BATCH");
+                if (e != nullptr) {
+                    return (int64_t) atoll(e);
+                }
+                const char * p = getenv("GGML_CUDA_GRAPHS_PASCAL");
+                return (int64_t) (p != nullptr && atoi(p) != 0 ? 8 : 0);
+            }();
+            if (max_batch > 0 && node->src[0]->ne[1] > max_batch) {
+                use_cuda_graph = false;
+                if (ggml_cuda_graph_debug_enabled()) {
+                    GGML_LOG_DEBUG("%s: disabling CUDA graphs for a batch of %lld rows\n", __func__, (long long) node->src[0]->ne[1]);
+                }
+            }
+        }
+
         if (!use_cuda_graph) {
             break;
         }
