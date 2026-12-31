@@ -5,6 +5,8 @@
 #include "mmq-few.cuh"
 
 #include <cstdint>
+#include <algorithm>
+#include <string>
 #include <type_traits>
 #include <atomic>
 #include <cstdio>
@@ -1714,6 +1716,221 @@ static void mul_mat_vec_q_moe_launch(
     }
 }
 
+// ---- dense U27_1 and narrow Q8_0 on Pascal (mul_mat_vec_q_dense_p40), 1 to 4 columns
+//
+// (Q8_0 with rows of 320 weights, the up projections of the hyper-connection mixers: a thread of mul_mat_vec_q holds 8
+// weights, a row is 40 of the block's 64 or 128 threads. Here a slot is those 8 weights; for U27_1 a chunk.)
+// mul_mat_vec_q gives a chunk of 32 weights to a thread and a row (or two) to a block of two or four warps: a row of
+// 2560 weights is 80 chunks, a pass and a quarter of 64 threads (48 of 128 lanes without work), and the chunk decode of
+// U27_1 is some 500 instructions with 80 multiplies, each two or three XMAD on Pascal: the launches are paced by
+// instructions (measured on a P40: 173 GB/s of weights of 317). As mul_mat_vec_q_tier_p40: a block is one warp that
+// runs R rows in P passes with no idle lane (R * K / CPT = 32 P; CPT chunks of a block of weights a thread), 32-bit
+// offsets, a chunk decoded once for the columns; the terms go to shared memory and the warp makes each row's sum in
+// mul_mat_vec_q's order: lane x holds, for each of its NW warps, the fma chain of the chunks x + 32 w, x + 32 w + 32 NW,
+// ..; the chains are added in the order of the warps, then warp_reduce_sum.
+static constexpr __host__ __device__ int mmvq_dense_p40_gcd32(const int kp) {
+    int g = 32;
+    while (kp % g != 0) {
+        g >>= 1;
+    }
+    return g;
+}
+
+static constexpr __host__ __device__ bool mmvq_dense_p40_div_ok(const int kp, const int n) {
+    const uint32_t m = 65536u/kp + 1u;
+    for (uint32_t g = 0; g < (uint32_t) n; ++g) {
+        if (((g*m) >> 16) != g/kp) {
+            return false;
+        }
+    }
+    return true;
+}
+
+template <int K, int NW>
+static __device__ __forceinline__ float mmvq_dense_p40_row_sum(const float * q) {
+    float a[NW];
+#pragma unroll
+    for (int w = 0; w < NW; ++w) {
+        a[w] = 0.0f;
+    }
+#pragma unroll
+    for (int it = 0; it < (K + 31)/32; ++it) {
+        const uint32_t i = threadIdx.x + 32u*it;
+        if (i < (uint32_t) K) {
+            a[it % NW] = fmaf(q[2u*i], q[2u*i + 1u], a[it % NW]);
+        }
+    }
+    float t = a[0];
+#pragma unroll
+    for (int w = 1; w < NW; ++w) {
+        t = __fadd_rn(t, a[w]);
+    }
+    return warp_reduce_sum<32>(t);
+}
+
+// slot sl of a row (its first block at row): for each column the scale product p and the integer sum s of the term
+// d * ds * sumi that vec_dot_u27_1_q8_1 / vec_dot_q8_0_q8_1 make (the kernel adds it with an FFMA)
+template <ggml_type type, int NC>
+static __device__ __forceinline__ void mmvq_dense_p40_term(
+        const uint8_t * __restrict__ row, const uint32_t sl, const int c, const block_q8_1 * __restrict__ y,
+        const uint32_t stride_col_y, float * __restrict__ p, float * __restrict__ s) {
+    if constexpr (type == GGML_TYPE_U27_1) {
+        const block_u27_1 * bx = (const block_u27_1 *) row + (sl >> 2);
+        int v[8];
+        const uint32_t w0 = u27_1_decode_chunk(bx, c, v);
+        const float d = __half2float(__ushort_as_half((unsigned short) (w0 & 0xFFFFu)));
+#pragma unroll
+        for (int n = 0; n < NC; ++n) {
+            const block_q8_1 * by = y + n*stride_col_y + sl;
+            int sumi = 0;
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                sumi = ggml_cuda_dp4a(v[i], get_int_b4(by->qs, i), sumi);
+            }
+            p[n] = d*__low2float(by->ds);
+            s[n] = (float) sumi;
+        }
+    } else {
+        static_assert(type == GGML_TYPE_Q8_0, "mmvq_dense_p40_term: type");
+        const block_q8_0 * bx = (const block_q8_0 *) row + (sl >> 2);
+        const int   v0 = get_int_b2(bx->qs, 2*c);
+        const int   v1 = get_int_b2(bx->qs, 2*c + 1);
+        const float d  = bx->d;
+#pragma unroll
+        for (int n = 0; n < NC; ++n) {
+            const block_q8_1 * by = y + n*stride_col_y + (sl >> 2);
+            int sumi = ggml_cuda_dp4a(v0, get_int_b4(by->qs, 2*c), 0);
+            sumi     = ggml_cuda_dp4a(v1, get_int_b4(by->qs, 2*c + 1), sumi);
+            const float d1 = __low2half(by->ds);
+            p[n] = d*d1;
+            s[n] = (float) sumi;
+        }
+    }
+}
+
+// K: slots a row (U27_1: chunks of 32 weights, Q8_0: 8 weights), four a block of weights
+template <ggml_type type, int K, int CPT, int NC>
+__launch_bounds__(ggml_cuda_get_physical_warp_size(), 1)
+static __global__ void mul_mat_vec_q_dense_p40(
+        const void * vx_ptr, const void * vy_ptr, float * dst_ptr, const uint32_t nrows_x,
+        const uint32_t stride_col_y, const uint32_t stride_col_dst) {
+    // as mul_mat_vec_q: without __restrict__ the activations are read with LDG.E and not LDG.E.CI (each read
+    // goes to L2 and not through the read-only cache of the SM): measured on a P40 a tenth of the speed
+    const void * GGML_CUDA_RESTRICT vx  = vx_ptr;
+    const void * GGML_CUDA_RESTRICT vy  = vy_ptr;
+    float      * GGML_CUDA_RESTRICT dst = dst_ptr;
+    constexpr int      KP = K/CPT;                         // slots a row
+    constexpr int      G  = mmvq_dense_p40_gcd32(KP);
+    constexpr uint32_t R  = 32/G;                          // rows a block
+    constexpr uint32_t P  = KP/G;                          // passes
+    constexpr int      NW = calc_nwarps(type, NC, MMVQ_PARAMETERS_PASCAL_DP4A);
+    constexpr uint32_t rb = (K/4)*(type == GGML_TYPE_U27_1 ? sizeof(block_u27_1) : sizeof(block_q8_0));
+    constexpr uint32_t dm = 65536u/KP + 1u;
+    static_assert(ggml_cuda_get_physical_warp_size() == 32 && K % 4 == 0 && (CPT == 1 || CPT == 2 || CPT == 4) &&
+        mmvq_dense_p40_div_ok(KP, 32*P), "mul_mat_vec_q_dense_p40: layout");
+    __shared__ float sm[2*NC*R*K];
+
+    const uint32_t row0 = R*blockIdx.x;
+    ggml_cuda_pdl_sync();
+    const block_q8_1 * GGML_CUDA_RESTRICT y = (const block_q8_1 *) vy;
+
+#pragma unroll 1
+    for (uint32_t pass = 0; pass < P; ++pass) {
+        const uint32_t g   = 32u*pass + threadIdx.x;
+        const uint32_t r   = (g*dm) >> 16;
+        const uint32_t sl  = g - r*KP;
+        // a row past the end reads the last row and writes nothing
+        const uint32_t off = min(row0 + r, nrows_x - 1u)*rb;
+        float p[CPT][NC];
+        float s[CPT][NC];
+#pragma unroll
+        for (int j = 0; j < CPT; ++j) {
+            const uint32_t ch = sl*CPT + j;
+            mmvq_dense_p40_term<type, NC>((const uint8_t *) vx + off, ch, CPT == 4 ? j : (int) (ch & 3u), y, stride_col_y, p[j], s[j]);
+        }
+#pragma unroll
+        for (int j = 0; j < CPT; ++j) {
+#pragma unroll
+            for (int n = 0; n < NC; ++n) {
+                float * q = sm + 2u*((n*R + r)*K + sl*CPT + j);
+                q[0] = p[j][n];
+                q[1] = s[j][n];
+            }
+        }
+    }
+    __syncthreads();
+#pragma unroll 1
+    for (uint32_t n = 0; n < (uint32_t) NC; ++n) {
+#pragma unroll 1
+        for (uint32_t r = 0; r < R; ++r) {
+            const float t = mmvq_dense_p40_row_sum<K, NW>(sm + 2u*(n*R + r)*K);
+            if (threadIdx.x == 0 && row0 + r < nrows_x) {
+                dst[n*stride_col_dst + row0 + r] = t;
+            }
+        }
+    }
+}
+
+// GGML_CUDA_P40_DENSE: 0 (default) = mul_mat_vec_q, 1 = mul_mat_vec_q_dense_p40 with a slot a thread, 2 / 4 = with
+// two / four slots (a block of weights) a thread. Off by default: measured on a P40 a tenth of the speed
+// of mul_mat_vec_q in every shape.
+static int & mmvq_dense_p40_mode() {
+    static int mode = getenv("GGML_CUDA_P40_DENSE") ? atoi(getenv("GGML_CUDA_P40_DENSE")) : 0;
+    return mode;
+}
+
+// U27_1: rows of 640, 2560 or 6144 weights; Q8_0: of 320; 1 to 4 columns; false: not a shape of this kernel
+template <ggml_type type>
+static bool mul_mat_vec_q_dense_p40_launch(
+        const void * vx, const void * vy, float * dst, const int64_t ncols_x, const int64_t nrows_x, const int64_t ncols_dst,
+        const int64_t stride_col_y, const int64_t stride_col_dst, const int cpt, cudaStream_t stream) {
+    if (ncols_x % 32 != 0 || ncols_dst < 1 || ncols_dst > 4 || !(cpt == 1 || cpt == 2 || cpt == 4)) {
+        return false;
+    }
+    static_assert(type == GGML_TYPE_U27_1 || type == GGML_TYPE_Q8_0, "mul_mat_vec_q_dense_p40_launch: type");
+    const int64_t k = ncols_x / (type == GGML_TYPE_U27_1 ? 32 : 8);
+    if (type == GGML_TYPE_U27_1 ? !(k == 20 || k == 80 || k == 192) : !(ncols_x == 320)) {
+        return false;
+    }
+    const int64_t rows_per_block = 32 / mmvq_dense_p40_gcd32((int) (k / cpt));
+    const dim3 block_nums((nrows_x + rows_per_block - 1) / rows_per_block, 1, 1);
+    const dim3 block_dims(32, 1, 1);
+    const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(block_nums, block_dims, 0, stream);
+
+    const auto launch = [&](auto k_tag, auto cpt_tag, auto nc_tag) {
+        constexpr int c_k   = decltype(k_tag)::value;
+        constexpr int c_cpt = decltype(cpt_tag)::value;
+        constexpr int c_nc  = decltype(nc_tag)::value;
+        ggml_cuda_kernel_launch(mul_mat_vec_q_dense_p40<type, c_k, c_cpt, c_nc>, launch_params,
+            vx, vy, dst, (uint32_t) nrows_x, (uint32_t) stride_col_y, (uint32_t) stride_col_dst);
+    };
+    const auto launch_nc = [&](auto k_tag, auto cpt_tag) {
+        switch (ncols_dst) {
+            case 1:  launch(k_tag, cpt_tag, std::integral_constant<int, 1>{}); break;
+            case 2:  launch(k_tag, cpt_tag, std::integral_constant<int, 2>{}); break;
+            case 3:  launch(k_tag, cpt_tag, std::integral_constant<int, 3>{}); break;
+            default: launch(k_tag, cpt_tag, std::integral_constant<int, 4>{}); break;
+        }
+    };
+    const auto launch_cpt = [&](auto k_tag) {
+        switch (cpt) {
+            case 1:  launch_nc(k_tag, std::integral_constant<int, 1>{}); break;
+            case 2:  launch_nc(k_tag, std::integral_constant<int, 2>{}); break;
+            default: launch_nc(k_tag, std::integral_constant<int, 4>{}); break;
+        }
+    };
+    if constexpr (type == GGML_TYPE_U27_1) {
+        switch (k) {
+            case 20: launch_cpt(std::integral_constant<int, 20>{});  break;
+            case 80: launch_cpt(std::integral_constant<int, 80>{});  break;
+            default: launch_cpt(std::integral_constant<int, 192>{}); break;
+        }
+    } else {
+        launch_cpt(std::integral_constant<int, 40>{});
+    }
+    return true;
+}
+
 template <ggml_type type>
 static void mul_mat_vec_q_switch_ncols_dst(
         const void * vx, const void * vy, const int32_t * ids, const ggml_cuda_mm_fusion_args_device fusion, float * dst,
@@ -1737,6 +1954,21 @@ static void mul_mat_vec_q_switch_ncols_dst(
     const mmvq_parameter_table_id table_id  = get_device_table_id(cc);
 
     const bool has_ids = ids != nullptr;
+
+    // dense U27_1 and narrow Q8_0 on Pascal (see mul_mat_vec_q_dense_p40)
+    if constexpr (type == GGML_TYPE_U27_1 || type == GGML_TYPE_Q8_0) {
+        const int mode = mmvq_dense_p40_mode();
+        if (mode != 0 && table_id == MMVQ_PARAMETERS_PASCAL_DP4A && warp_size == 32 && !has_ids &&
+                fusion.gate == nullptr && fusion.x_bias == nullptr && fusion.gate_bias == nullptr &&
+                fusion.x_scale == nullptr && fusion.gate_scale == nullptr && fusion.shared_up == nullptr &&
+                nchannels_x == 1 && nchannels_dst == 1 && nsamples_x == 1 && nsamples_dst == 1 &&
+                stride_row_x == ncols_x / ggml_cuda_type_traits<type>::qk &&
+                (size_t) nrows_x * (size_t) stride_row_x * ggml_type_size(type) <= (size_t) UINT32_MAX &&
+                mul_mat_vec_q_dense_p40_launch<type>(vx, vy, dst, ncols_x, nrows_x, ncols_dst, stride_col_y, stride_col_dst,
+                    mode == 2 || mode == 4 ? mode : 1, stream)) {
+            return;
+        }
+    }
 
     // How the K loop divides up at the baseline block width, both decisions below use these.
     constexpr int qk                    = ggml_cuda_type_traits<type>::qk;
@@ -2294,6 +2526,7 @@ static char * mmvq_src1_q8_1(ggml_backend_cuda_context & ctx, const ggml_tensor 
         const int64_t s11 = src1->nb[1] / ts_src1;
         const int64_t s12 = src1->nb[2] / ts_src1;
         const int64_t s13 = src1->nb[3] / ts_src1;
+        ggml_cuda_p40_trace_add("quantize", src1->view_src ? src1->view_src : src1, nullptr);
         quantize_row_q8_1_cuda(src1->data, src1->type, src1_q8_1, ne10, s11, s12, s13, ne10_padded, ne11, ne12, ne13, ctx.stream());
     }
     return src1_q8_1;
@@ -3951,7 +4184,8 @@ static bool ggml_cuda_mul_mat_vec_q_tier_p40_supported(const ggml_tensor * up_lo
 
 static void ggml_cuda_mul_mat_vec_q_tier_p40(ggml_backend_cuda_context & ctx, const ggml_tensor * up_lo, const ggml_tensor * up_hi,
         const ggml_tensor * gate_lo, const ggml_tensor * gate_hi, ggml_tensor * dst,
-        const ggml_tensor * lookup_lo, const ggml_tensor * lookup_hi) {
+        const ggml_tensor * lookup_lo, const ggml_tensor * lookup_hi,
+        const ggml_tensor * routed = nullptr) {
     GGML_ASSERT(ggml_cuda_mul_mat_vec_q_tier_p40_supported(up_lo, up_hi, gate_lo, gate_hi, dst));
     const int64_t n_used = dst->ne[1];
     const int64_t n_tok  = dst->ne[2];
@@ -3979,14 +4213,21 @@ static void ggml_cuda_mul_mat_vec_q_tier_p40(ggml_backend_cuda_context & ctx, co
     const char * x_q8_1 = mmvq_src1_q8_1(ctx, x, x_q8_1_pool);
 
     const int64_t s11 = GGML_PAD(x->ne[0], MATRIX_ROW_PADDING) / QK8_1;
+        // GGML_CUDA_P40_FUSE: the routed ids as the router wrote them (a view with a stride), when the copy that made
+    // them contiguous for the lookups was not run; the same ids
+    GGML_ASSERT(routed == nullptr || (lookup_lo != nullptr && lookup_hi != nullptr && routed->type == GGML_TYPE_I32 &&
+        routed->nb[0] == sizeof(int32_t) && routed->nb[1] % sizeof(int32_t) == 0 &&
+        routed->ne[0] == n_used && ggml_nelements(routed) == n_used*n_tok));
+    const int64_t routed_stride = routed ? routed->nb[1] / sizeof(int32_t) : 0;
     mul_mat_vec_q_tier_p40_launch<GGML_TYPE_T3_7, GGML_TYPE_P5_4>(
         w_lo->data, w_hi->data, gate_lo ? gate_lo->src[0]->data : nullptr, gate_hi ? gate_hi->src[0]->data : nullptr,
-        x_q8_1, (const int32_t *) (lookup_lo ? lookup_lo->src[1]->data : ids_lo->data),
-        (const int32_t *) (lookup_hi ? lookup_hi->src[1]->data : ids_hi->data), (float *) dst->data,
+        x_q8_1, (const int32_t *) (routed ? routed->data : lookup_lo ? lookup_lo->src[1]->data : ids_lo->data),
+        (const int32_t *) (routed ? routed->data : lookup_hi ? lookup_hi->src[1]->data : ids_hi->data), (float *) dst->data,
         x->ne[0] / QK_T3_7, dst->ne[0], n_used, n_tok,
         w_lo->nb[2] / sizeof(block_t3_7), w_hi->nb[2] / sizeof(block_p5_4),
         x->ne[1], x->ne[1]*s11, s11, dst->nb[2] / sizeof(float), dst->nb[1] / sizeof(float),
-        lookup_lo ? n_used : ids_lo->nb[1] / sizeof(int32_t), lookup_hi ? n_used : ids_hi->nb[1] / sizeof(int32_t),
+        routed ? routed_stride : lookup_lo ? n_used : ids_lo->nb[1] / sizeof(int32_t),
+        routed ? routed_stride : lookup_hi ? n_used : ids_hi->nb[1] / sizeof(int32_t),
         lookup_lo ? (const float *) lookup_lo->src[0]->data : nullptr, lookup_hi ? (const float *) lookup_hi->src[0]->data : nullptr,
         lookup_lo ? lookup_lo->src[0]->nb[1] / sizeof(float) : 0, lookup_hi ? lookup_hi->src[0]->nb[1] / sizeof(float) : 0,
         ctx.stream());
@@ -4002,14 +4243,22 @@ bool ggml_cuda_mul_mat_vec_q_tier_any_supported(const ggml_tensor * up_lo, const
            (gate_lo == nullptr && ggml_cuda_mul_mat_q_tier_supported(up_lo, up_hi, dst));
 }
 
+bool ggml_cuda_mul_mat_vec_q_tier_routed_supported(const ggml_tensor * up_lo, const ggml_tensor * up_hi,
+        const ggml_tensor * gate_lo, const ggml_tensor * gate_hi, const ggml_tensor * dst) {
+    return ggml_cuda_mul_mat_vec_q_tier_p40_supported(up_lo, up_hi, gate_lo, gate_hi, dst);
+}
+
 void ggml_cuda_mul_mat_vec_q_tier_any(ggml_backend_cuda_context & ctx, const ggml_tensor * up_lo, const ggml_tensor * up_hi,
         const ggml_tensor * gate_lo, const ggml_tensor * gate_hi, ggml_tensor * dst,
-        const ggml_tensor * lookup_lo, const ggml_tensor * lookup_hi) {
+        const ggml_tensor * lookup_lo, const ggml_tensor * lookup_hi, const ggml_tensor * routed) {
     // the fork's kernel wherever it applies (its path is unchanged), the generic-layout one elsewhere
     if (ggml_cuda_mul_mat_vec_q_tier_p40_supported(up_lo, up_hi, gate_lo, gate_hi, dst)) {
         // Pascal, T3_7 beside P5_4
-        ggml_cuda_mul_mat_vec_q_tier_p40(ctx, up_lo, up_hi, gate_lo, gate_hi, dst, lookup_lo, lookup_hi);
-    } else if (ggml_cuda_mul_mat_vec_q_tier_supported(up_lo, up_hi, gate_lo, gate_hi, dst)) {
+        ggml_cuda_mul_mat_vec_q_tier_p40(ctx, up_lo, up_hi, gate_lo, gate_hi, dst, lookup_lo, lookup_hi, routed);
+        return;
+    }
+    GGML_ASSERT(routed == nullptr);
+    if (ggml_cuda_mul_mat_vec_q_tier_supported(up_lo, up_hi, gate_lo, gate_hi, dst)) {
         ggml_cuda_mul_mat_vec_q_tier(ctx, up_lo, up_hi, gate_lo, gate_hi, dst, lookup_lo, lookup_hi);
     } else if (ggml_cuda_mul_mat_vec_q_tier_gen_supported(up_lo, up_hi, gate_lo, gate_hi, dst)) {
         ggml_cuda_mul_mat_vec_q_tier_gen(ctx, up_lo, up_hi, gate_lo, gate_hi, dst, lookup_lo, lookup_hi);
@@ -4203,4 +4452,77 @@ void ggml_cuda_op_mul_mat_vec_q(
         1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, stream);
 
     GGML_UNUSED_VARS(src1, dst, src1_ddf_i, src1_ncols, src1_padded_row_size);
+}
+
+// ---- GGML_CUDA_P40_TRACE (see mmvq.cuh)
+
+static int & ggml_cuda_p40_trace_left() {
+    static int left = getenv("GGML_CUDA_P40_TRACE") ? atoi(getenv("GGML_CUDA_P40_TRACE")) : 0;
+    return left;
+}
+
+static std::map<std::string, int> & ggml_cuda_p40_trace_map() {
+    static std::map<std::string, int> m;
+    return m;
+}
+
+bool ggml_cuda_p40_trace_on() {
+    return ggml_cuda_p40_trace_left() > 0;
+}
+
+static std::string ggml_cuda_p40_trace_name(const ggml_tensor * t) {
+    std::string r = ggml_op_name(t->op);
+    r += " '";
+    bool in_num = false;
+    for (const char * c = t->name; *c != 0; ++c) {
+        if (*c >= '0' && *c <= '9') {
+            if (!in_num) {
+                r += 'N';
+            }
+            in_num = true;
+        } else {
+            r += *c;
+            in_num = false;
+        }
+    }
+    r += "'";
+    if ((t->op == GGML_OP_MUL_MAT || t->op == GGML_OP_MUL_MAT_ID) && t->src[0] != nullptr) {
+        r += " w=" + std::string(ggml_type_name(t->src[0]->type));
+    }
+    r += " [";
+    r += std::to_string(t->ne[0]) + "," + std::to_string(t->ne[1]) + "," + std::to_string(t->ne[2]) + "]";
+    return r;
+}
+
+void ggml_cuda_p40_trace_add(const char * kind, const ggml_tensor * first, const ggml_tensor * last) {
+    if (!ggml_cuda_p40_trace_on()) {
+        return;
+    }
+    std::string key = std::string(kind) + "  " + ggml_cuda_p40_trace_name(first);
+    if (last != nullptr && last != first) {
+        key += "  ..  " + ggml_cuda_p40_trace_name(last);
+    }
+    ggml_cuda_p40_trace_map()[key]++;
+}
+
+void ggml_cuda_p40_trace_dump(const int n_nodes) {
+    if (!ggml_cuda_p40_trace_on()) {
+        return;
+    }
+    std::map<std::string, int> & m = ggml_cuda_p40_trace_map();
+    if (n_nodes >= 1000) {
+        std::vector<std::pair<int, std::string>> v;
+        int total = 0;
+        for (const auto & kv : m) {
+            v.emplace_back(kv.second, kv.first);
+            total += kv.second;
+        }
+        std::sort(v.begin(), v.end(), [](const auto & a, const auto & b) { return a.first != b.first ? a.first > b.first : a.second < b.second; });
+        fprintf(stderr, "P40_TRACE graph of %d nodes: %d kernels or groups\n", n_nodes, total);
+        for (const auto & e : v) {
+            fprintf(stderr, "P40_TRACE %5d  %s\n", e.first, e.second.c_str());
+        }
+        ggml_cuda_p40_trace_left()--;
+    }
+    m.clear();
 }

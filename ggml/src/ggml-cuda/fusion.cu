@@ -1,5 +1,6 @@
 #include "fwht.cuh"
 #include "fusion.cuh"
+#include "cpy.cuh"
 #include "graph.cuh"
 #include "binbcast.cuh"
 #include "dsv4-hc.cuh"
@@ -2604,7 +2605,10 @@ static int ggml_cuda_try_fuse_tier_stacks(ggml_backend_cuda_context * cuda_ctx, 
 // lookup (plain stack) -> lookup (rich stack) -> tier group: the graph order build_lora_mm_id gives a tiered projection.
 // Nothing but the products of the group reads the looked-up ids: the kernel of the group maps the routed ids itself
 // and the two lookups are not run.
-static int ggml_cuda_try_fuse_tier_lookup_stacks(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
+// routed (GGML_CUDA_P40_FUSE): the view the routed ids were copied from, when that copy was not run (see
+// ggml_cuda_try_skip_tier_ids_cont): the kernel reads the ids there. match_only: nothing is launched.
+static int ggml_cuda_try_fuse_tier_lookup_stacks(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i,
+        const ggml_tensor * routed = nullptr, const bool match_only = false) {
     if (ggml_cuda_tier_mode() < 3 || i + 8 >= cgraph->n_nodes ||
             !ggml_cuda_match_get_rows_cast(cgraph, i) || !ggml_cuda_match_get_rows_cast(cgraph, i + 3)) {
         return 0;
@@ -2636,9 +2640,61 @@ static int ggml_cuda_try_fuse_tier_lookup_stacks(ggml_backend_cuda_context * cud
             return 0;
         }
     }
+    if (routed != nullptr) {
+        // both lookups read the copy of this view, and the kernel reads the view when it writes the result
+        const ggml_tensor * flat = rows_lo->src[1];
+        if (rows_hi->src[1] != flat || flat->op != GGML_OP_RESHAPE || flat->src[0] == nullptr ||
+                flat->src[0]->op != GGML_OP_CONT || flat->src[0]->src[0] != routed ||
+                routed->type != GGML_TYPE_I32 || routed->nb[0] != sizeof(int32_t) || routed->nb[1] % sizeof(int32_t) != 0 ||
+                routed->ne[0] != g.dst->ne[1] || routed->ne[1] != g.dst->ne[2] || routed->ne[2] != 1 || routed->ne[3] != 1 ||
+                ggml_cuda_tensors_overlap(routed, g.dst) ||
+                !ggml_cuda_mul_mat_vec_q_tier_routed_supported(g.up_lo, g.up_hi, g.gate_lo, g.gate_hi, g.dst)) {
+            return 0;
+        }
+    }
+    if (match_only) {
+        return g.last - i;
+    }
 
-    ggml_cuda_mul_mat_vec_q_tier_any(*cuda_ctx, g.up_lo, g.up_hi, g.gate_lo, g.gate_hi, g.dst, rows_lo, rows_hi);
+    ggml_cuda_mul_mat_vec_q_tier_any(*cuda_ctx, g.up_lo, g.up_hi, g.gate_lo, g.gate_hi, g.dst, rows_lo, rows_hi, routed);
     return g.last - i;
+}
+
+// GGML_CUDA_P40_FUSE: CONT (the routed ids of several tokens, a view of the sorted ids, made
+// contiguous) -> RESHAPE -> the lookups and the products of a tiered projection. The kernel of the group reads the
+// ids from the view with its stride, nothing else reads the copy: it is not run. The group is matched here as it is
+// two nodes later; if it does not run after all, the copy is made then (ggml_cuda_try_fuse).
+struct ggml_cuda_p40_skipped_cont {
+    const ggml_backend_cuda_context * ctx    = nullptr;
+    const ggml_cgraph *               cgraph = nullptr;
+    int                               idx    = -1; // node of the first lookup
+    ggml_tensor *                     cont   = nullptr;
+};
+static thread_local ggml_cuda_p40_skipped_cont ggml_cuda_p40_skipped;
+
+static int ggml_cuda_try_skip_tier_ids_cont(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
+    if (!ggml_cuda_p40_fuse() || i + 2 >= cgraph->n_nodes) {
+        return 0;
+    }
+    ggml_tensor *       cont    = cgraph->nodes[i];
+    const ggml_tensor * view    = cont->src[0];
+    const ggml_tensor * reshape = cgraph->nodes[i + 1];
+    if (cont->op != GGML_OP_CONT || cont->type != GGML_TYPE_I32 || view == nullptr || view->type != GGML_TYPE_I32 ||
+            ggml_is_contiguous(view) || reshape->op != GGML_OP_RESHAPE || reshape->src[0] != cont ||
+            ggml_node_get_use_count(cgraph, i) != 1 || ggml_node_get_use_count(cgraph, i + 1) != 2 ||
+            ((cont->flags | reshape->flags) & GGML_TENSOR_FLAG_OUTPUT) ||
+            cgraph->nodes[i + 2]->op != GGML_OP_GET_ROWS || cgraph->nodes[i + 2]->src[1] != reshape ||
+            (cgraph->nodes[i + 2]->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
+        return 0;
+    }
+    if (ggml_cuda_try_fuse_tier_lookup_stacks(cuda_ctx, cgraph, i + 2, view, /*match_only=*/true) <= 0) {
+        return 0;
+    }
+    ggml_cuda_p40_skipped.ctx    = cuda_ctx;
+    ggml_cuda_p40_skipped.cgraph = cgraph;
+    ggml_cuda_p40_skipped.idx    = i + 2;
+    ggml_cuda_p40_skipped.cont   = cont;
+    return GGML_CUDA_FUSE_SKIP_NODE;
 }
 
 // The rotation of a weight's input (build_hadamard_input): [MUL by the signs -> RESHAPE ->] MUL_MAT with the Hadamard
@@ -2688,14 +2744,17 @@ static int ggml_cuda_try_fuse_hadamard_input(ggml_backend_cuda_context * cuda_ct
 
     void * q8 = nullptr;
     const int64_t ne0 = ggml_cuda_q8_1_wanted_ne0(cuda_ctx, cgraph, i_rot);
-    if (ne0 > 0 && ne0 % MATRIX_ROW_PADDING == 0 && rot->ne[0] % QK8_1 == 0) {
+    // GGML_CUDA_P40_FUSE: also columns the cache pads (640 values: the inputs of the down projections)
+    const bool padded = ne0 > 0 && ne0 % MATRIX_ROW_PADDING != 0 && ggml_cuda_p40_fuse() && ne0 % QK8_1 == 0 &&
+        ggml_cuda_op_fwht_q8_1_padded_supported(rot->ne[0], ne0);
+    if (ne0 > 0 && (ne0 % MATRIX_ROW_PADDING == 0 || padded) && rot->ne[0] % QK8_1 == 0) {
         q8 = cuda_ctx->q8_1_cache.add(rot->data, ggml_nbytes(rot), ne0, ggml_nelements(rot) / ne0, /*produced=*/true);
     }
     if (mul == nullptr && q8 == nullptr) {
         return -1;
     }
 
-    const bool ok = ggml_cuda_op_fwht(*cuda_ctx, x, rot, signs, q8);
+    const bool ok = ggml_cuda_op_fwht(*cuda_ctx, x, rot, signs, q8, q8 != nullptr && padded ? ne0 : 0);
     GGML_ASSERT(ok);
     return i_rot - i;
 }
@@ -3279,6 +3338,8 @@ static int ggml_cuda_try_fuse_qwen4_hc(ggml_backend_cuda_context * cuda_ctx, ggm
             const int n = ggml_cuda_try_fuse_hadamard_input(cuda_ctx, cgraph, i);
             return n > 0 ? n : 0;
         }
+        case GGML_OP_CONT:
+            return ggml_cuda_try_skip_tier_ids_cont(cuda_ctx, cgraph, i);
         case GGML_OP_GET_ROWS: {
             const int n = ggml_cuda_try_fuse_tier_lookup_stacks(cuda_ctx, cgraph, i);
             return n > 0 ? n : ggml_cuda_try_fuse_get_rows_cast(cuda_ctx, cgraph, i);
@@ -3376,6 +3437,21 @@ static int ggml_cuda_try_fuse_rms_mul_silu(ggml_backend_cuda_context * cuda_ctx,
 
 // try and fuse nodes and return the number of nodes to skip
 int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
+    if (ggml_cuda_p40_skipped.idx >= 0 && ggml_cuda_p40_skipped.ctx == cuda_ctx && ggml_cuda_p40_skipped.cgraph == cgraph &&
+            i >= ggml_cuda_p40_skipped.idx) {
+        // the copy of the routed ids was left out for the kernel of the group that starts at idx
+        const ggml_cuda_p40_skipped_cont sk = ggml_cuda_p40_skipped;
+        ggml_cuda_p40_skipped = ggml_cuda_p40_skipped_cont();
+        if (i == sk.idx) {
+            if (int n = ggml_cuda_try_fuse_tier_lookup_stacks(cuda_ctx, cgraph, i, sk.cont->src[0])) {
+                return n;
+            }
+        }
+        // that kernel does not run after all: the copy now, before its readers
+        cuda_ctx->q8_1_cache.invalidate(sk.cont->data, ggml_nbytes(sk.cont));
+        ggml_cuda_dup(*cuda_ctx, sk.cont);
+    }
+
     if (cuda_ctx->deferred_reduction.tail_idx >= 0 && i >= cuda_ctx->deferred_reduction.tail_idx) {
         // a weighted sum of routed experts that was left to the kernel of the tail starting here
         const ggml_cuda_deferred_reduction red = cuda_ctx->deferred_reduction;

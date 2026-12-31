@@ -1,4 +1,5 @@
 #include "norm.cuh"
+#include "mmvq.cuh"
 #include "unary.cuh"
 #include "convert.cuh"
 #include <cstdint>
@@ -582,6 +583,21 @@ static bool rms_norm_f32_dispatch(
                 case 512:  RMS_NORM_LAUNCH_Q8(512);  return true;
                 case 1024: RMS_NORM_LAUNCH_Q8(1024); return true;
                 default:   break;
+            }
+            // GGML_CUDA_P40_FUSE: rows of whole warps in the block of the launch below (2560
+            // values: 20 warps of a block of 1024 threads). The warps of the row are whole, the others write nothing:
+            // the values and the q8_1 form are those of that launch and of quantize_q8_1.
+            if (ggml_cuda_p40_fuse() && n4 % 32 == 0 && n4 > 32 && n4 < 1024) {
+                if (n4 <= 128) {
+                    RMS_NORM_LAUNCH_Q8(128);
+                } else if (n4 <= 256) {
+                    RMS_NORM_LAUNCH_Q8(256);
+                } else if (n4 <= 512) {
+                    RMS_NORM_LAUNCH_Q8(512);
+                } else {
+                    RMS_NORM_LAUNCH_Q8(1024);
+                }
+                return true;
             }
         }
     }
