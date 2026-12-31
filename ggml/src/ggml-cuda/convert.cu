@@ -82,7 +82,13 @@ static __global__ void dequantize_block_q8_0_f16(const void * __restrict__ vx, h
         const half    d = *b0;
         const char2  qs = ((const char2 *) (b0 + 1))[threadIdx.x % (QK8_0/2)];
 
+#ifdef FAST_FP16_AVAILABLE
         y2[iy/2 + threadIdx.x] = __hmul2(make_half2(qs.x, qs.y), __half2half2(d));
+#else
+        // slow half arithmetic: the float product of an int8 and a half is exact, so the result is the same
+        const float df = __half2float(d);
+        y2[iy/2 + threadIdx.x] = make_half2(qs.x*df, qs.y*df);
+#endif // FAST_FP16_AVAILABLE
     }
 #else
     GGML_UNUSED_VARS(vx, y, k, rows, n_rows);

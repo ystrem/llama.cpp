@@ -437,6 +437,8 @@ private:
     // graph size is the same as the previously scheduled one (unexpected) or different
     int32_t n_reallocs_same = 0;
     int32_t n_reallocs_diff = 0;
+    // prompt re-plans to leave alone after the worst case plan did not fit one (see process_ubatch)
+    int32_t rereserve_skip = 0;
 
     ggml_backend_t backend_cpu = nullptr;
     std::vector<ggml_backend_ptr> backends;

@@ -765,13 +765,27 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
         }
     }
 
-    // without a bias only the MMA and vec kernels read K/V through kv_rows
+    // without a bias the MMA, vec and tile kernels read K/V through kv_rows
     if (kv_rows) {
-        if (!(GGML_CUDA_CC_IS_NVIDIA(cc) && turing_mma_available(cc) && mask)) {
-            return BEST_FATTN_KERNEL_NONE;
-        }
         float logit_softcap = 0.0f;
         memcpy(&logit_softcap, (const float *) KQV->op_params + 2, sizeof(float));
+        if (!(GGML_CUDA_CC_IS_NVIDIA(cc) && turing_mma_available(cc))) {
+            // Pascal and older: no tensor cores
+            if (!GGML_CUDA_CC_IS_NVIDIA(cc) || !mask || logit_softcap != 0.0f || max_bias != 0.0f || n_kv % FATTN_KQ_STRIDE != 0) {
+                return BEST_FATTN_KERNEL_NONE;
+            }
+            // one query per list: the vec kernel reads quantized K/V in place
+            if (Q->ne[1] == 1 && (ggml_is_quantized(K->type) || ggml_is_quantized(V->type)) &&
+                    ggml_cuda_get_fattn_vec_case(Q->ne[0], K->type, V->type) != nullptr) {
+                return BEST_FATTN_KERNEL_VEC;
+            }
+            // the tile kernel gathers the listed rows, other K/V types than f16 are converted to f16 first (listed rows only for q8_0)
+            const bool tile_rows = Q->ne[0] == V->ne[0] && (Q->ne[0] == 64 || Q->ne[0] == 128 || Q->ne[0] == 256);
+            return tile_rows ? BEST_FATTN_KERNEL_TILE : BEST_FATTN_KERNEL_NONE;
+        }
+        if (!mask) {
+            return BEST_FATTN_KERNEL_NONE;
+        }
 
         // the vec kernel reads quantized/bf16/f8 K/V in place, the MMA kernel would convert the whole cache to f16
         // only for K/V pairs with a compiled vec kernel, the f16 fallback of the vec kernel also converts the whole cache
