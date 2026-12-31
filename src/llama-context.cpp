@@ -173,6 +173,11 @@ llama_context::llama_context(
     //     may need to be backend-dependent
     LLAMA_LOG_INFO("%s: constructing llama_context\n", __func__);
 
+    // p40: the second head of an MTP draft context (LLAMA_MTP_VOCAB_TOPN), built once for the model
+    if (params.ctx_type == LLAMA_CONTEXT_TYPE_MTP) {
+        const_cast<llama_model &>(model).init_output_topn();
+    }
+
     t_start_us = model.t_start_us;
     t_load_us  = model.t_load_us;
 

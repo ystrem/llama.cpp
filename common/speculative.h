@@ -86,6 +86,10 @@ common_speculative_draft_params & common_speculative_get_draft_params(common_spe
 // optionally call once at the beginning of a new generation
 void common_speculative_begin(common_speculative * spec, llama_seq_id seq_id, const llama_tokens & prompt);
 
+// p40: the prompt of seq_id ends at position n_prompt - 1; lets an implementation skip the head of a long prompt
+// (draft-mtp with LLAMA_MTP_PROMPT_TAIL). Call before the batches of the prompt are processed, any number of times.
+void common_speculative_prompt_end(common_speculative * spec, llama_seq_id seq_id, llama_pos n_prompt);
+
 // process the batch and update the internal state of the speculative context
 bool common_speculative_process(common_speculative * spec, const common_batch & batch);
 

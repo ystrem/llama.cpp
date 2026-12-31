@@ -865,6 +865,14 @@ struct llama_model {
     struct ggml_tensor * output_hi       = nullptr;
     struct ggml_tensor * output_lo       = nullptr;
     struct ggml_tensor * output_inv_perm = nullptr;
+    // p40: the head of an MTP draft context over the most frequent tokens only (LLAMA_MTP_VOCAB_TOPN), see init_output_topn()
+    // logits of token t = row output_topn_inv[t] of output_topn, or none (the row n_topn)
+    struct ggml_tensor * output_topn     = nullptr;
+    struct ggml_tensor * output_topn_inv = nullptr;
+    struct ggml_context * output_topn_ctx = nullptr;
+    struct ggml_backend_buffer * output_topn_buf = nullptr;
+    bool                 output_topn_tried = false;
+    bool init_output_topn();
     struct ggml_tensor * output_b        = nullptr;
     struct ggml_tensor * output_norm_enc = nullptr;
 

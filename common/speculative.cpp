@@ -208,6 +208,9 @@ struct common_speculative_impl {
 
     virtual bool process(const common_batch & batch) = 0;
 
+    // p40: see common_speculative_prompt_end()
+    virtual void prompt_end(llama_seq_id /*seq_id*/, llama_pos /*n_prompt*/) {}
+
     virtual void draft(common_speculative_draft_params_vec & dparams) = 0;
 
     virtual void accept(llama_seq_id seq_id, uint16_t n_accepted, bool is_other) = 0;
@@ -1986,6 +1989,20 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
     // made again, the same rows), so its size and with it the graph of the draft context stay the same.
     std::vector<std::vector<deferred_token>> recent;
 
+    // p40 (LLAMA_MTP_PROMPT_TAIL=K): the draft context reads the last K tokens of a prompt only, the tokens before
+    // them never reach its memory. The memory of the head starts at the tail: a draft is a little worse right after a
+    // long prompt, the target verifies every token. One sequence, own memory, one head.
+    int32_t                prompt_tail = 0;
+    std::vector<llama_pos> skip_before;   // [n_seq] positions below are not read
+    std::vector<uint8_t>   skipped;       // [n_seq] tokens were skipped since the memory was last consistent
+    int64_t                n_tail_skipped = 0;
+
+    void prompt_end(llama_seq_id seq_id, llama_pos n_prompt) override {
+        if (prompt_tail > 0 && seq_id >= 0 && seq_id < (llama_seq_id) n_seq) {
+            skip_before[seq_id] = std::max<llama_pos>(0, n_prompt - prompt_tail);
+        }
+    }
+
     size_t deferred_max() const {
         return (size_t) 4 * (params.n_max + 1);
     }
@@ -2151,6 +2168,19 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         deferred_n_verify.assign(n_seq, 0);
         verify_on_host.assign(n_seq, 0);
         SPC_TRC("- catch-up in the decode of the next draft: %s\n", defer ? "yes" : "no");
+
+        skip_before.assign(n_seq, 0);
+        skipped.assign(n_seq, 0);
+        if (const char * env = getenv("LLAMA_MTP_PROMPT_TAIL")) {
+            prompt_tail = atoi(env);
+            if (prompt_tail > 0 && (is_mem_shared || chain_heads || n_seq != 1)) {
+                LOG_WRN("%s: LLAMA_MTP_PROMPT_TAIL needs one sequence and a single head with its own memory, ignored\n", __func__);
+                prompt_tail = 0;
+            }
+            if (prompt_tail > 0) {
+                LOG_INF("%s: the MTP head reads the last %d tokens of a prompt (LLAMA_MTP_PROMPT_TAIL)\n", __func__, prompt_tail);
+            }
+        }
     }
 
     ~common_speculative_impl_draft_mtp() override {
@@ -2223,7 +2253,49 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 
         const size_t row_bytes = (size_t) n_embd * sizeof(float);
 
-        if (can_defer(batch_in)) {
+        // p40: the first token of the batch that the draft context reads (LLAMA_MTP_PROMPT_TAIL, one sequence)
+        int32_t k_first = 0;
+        if (prompt_tail > 0 && i_batch_beg[0] >= 0) {
+            while (k_first < n_tokens && batch_in.tokens[k_first].pos[0] < skip_before[0]) {
+                k_first++;
+            }
+            if (k_first > 0) {
+                // what waited is of a history that the memory no longer continues
+                deferred[0].clear();
+                recent[0].clear();
+                deferred_n_verify[0] = 0;
+                verify_on_host[0]    = 0;
+                skipped[0]           = 1;
+                n_tail_skipped      += k_first;
+            }
+            if (k_first == n_tokens) {
+                // nothing to read: keep the row that the next token pairs with
+                if (dev_rows) {
+                    llama_get_embeddings_nextn_rows(ctx_tgt, n_tokens - 1, 1, pending_h[0].data());
+                } else {
+                    std::memcpy(pending_h[0].data(), llama_get_embeddings_nextn(ctx_tgt) + (size_t) (n_tokens - 1) * n_embd, row_bytes);
+                }
+                verify_h_rows[0] = 0;
+                verify_row0[0]   = -1;
+                return true;
+            }
+            if (skipped[0]) {
+                // the tail starts here: the memory must be empty or end right before it
+                auto * mem = llama_get_memory(ctx_dft);
+                const llama_pos pos_max = llama_memory_seq_pos_max(mem, 0);
+                if (pos_max >= 0 && pos_max != batch_in.tokens[k_first].pos[0] - 1) {
+                    llama_memory_seq_rm(mem, 0, -1, -1);
+                }
+                deferred[0].clear();
+                recent[0].clear();
+                deferred_n_verify[0] = 0;
+                skipped[0] = 0;
+                SPC_TRC("MTP head: prompt tail starts at pos %d (%lld tokens skipped so far)\n",
+                        (int) batch_in.tokens[k_first].pos[0], (long long) n_tail_skipped);
+            }
+        }
+
+        if (k_first == 0 && can_defer(batch_in)) {
             for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
                 if (i_batch_beg[seq_id] < 0) {
                     continue;
@@ -2294,7 +2366,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 
             const float * h_tgt = dev_rows ? nullptr : llama_get_embeddings_nextn(ctx_tgt);
 
-            for (int k = 0; k < n_tokens; ++k) {
+            for (int k = k_first; k < n_tokens; ++k) {
                 const auto & t = batch_in.tokens[k];
 
                 const llama_seq_id seq_id = t.seq_id;
@@ -3751,6 +3823,15 @@ common_speculative_draft_params & common_speculative_get_draft_params(
     GGML_ASSERT(seq_id < (llama_seq_id) spec->dparams.size());
 
     return spec->dparams[seq_id];
+}
+
+void common_speculative_prompt_end(common_speculative * spec, llama_seq_id seq_id, llama_pos n_prompt) {
+    if (spec == nullptr) {
+        return;
+    }
+    for (auto & impl : spec->impls) {
+        impl->prompt_end(seq_id, n_prompt);
+    }
 }
 
 void common_speculative_begin(common_speculative * spec, llama_seq_id seq_id, const llama_tokens & prompt) {

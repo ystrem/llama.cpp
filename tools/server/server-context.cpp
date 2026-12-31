@@ -4438,6 +4438,9 @@ private:
 
                     const int32_t n_decision_first = slot.task->type == SERVER_TASK_TYPE_DECISION ? slot.task->decision.pos_first() : -1;
 
+                    // p40: lets the MTP head skip the head of a long prompt (LLAMA_MTP_PROMPT_TAIL)
+                    common_speculative_prompt_end(spec.get(), slot.id, (llama_pos) slot.task->n_tokens());
+
                     // add prompt tokens for processing in the current batch
                     while (slot.prompt.n_tokens() < slot.task->n_tokens() && batch.size() < n_batch) {
                         // get next token to process
@@ -4588,6 +4591,8 @@ private:
     bool add_prompt_mixed(server_slot & slot) {
         const auto & input_tokens = slot.task->tokens;
         const auto n_tokens_prev = batch.size();
+
+        common_speculative_prompt_end(spec.get(), slot.id, (llama_pos) slot.task->n_tokens());
 
         while (slot.prompt.n_tokens() < slot.task->n_tokens()) {
             const auto cur_token_idx = slot.prompt.n_tokens();

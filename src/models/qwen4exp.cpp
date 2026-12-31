@@ -729,7 +729,15 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
     cb(cur, "result_norm", -1);
     res->t_embd = cur;
 
-    cur = build_head(cur);
+    if (model.output_topn != nullptr) {
+        // p40 (LLAMA_MTP_VOCAB_TOPN): the head over the most frequent tokens, every other token gets a logit that is
+        // never drawn. The logits keep the order and the size of the vocabulary, so the samplers see no difference.
+        ggml_tensor * sub  = build_lora_mm(model.output_topn, cur);                                    // [n_topn, n_outputs]
+        ggml_tensor * none = ggml_scale_bias(ctx0, ggml_view_2d(ctx0, sub, 1, sub->ne[1], sub->nb[1], 0), 0.0f, -1.0e30f);
+        cur = ggml_concat_gather0(ctx0, sub, none, model.output_topn_inv);
+    } else {
+        cur = build_head(cur);
+    }
     cb(cur, "result_output", -1);
     res->t_logits = cur;
 }
